@@ -32,9 +32,12 @@ const EmailProvider = require('../models/EmailProvider.js');
 const EmailLog = require('../models/EmailLog.js');
 const SmtpLog = require('../models/SmtpLog.js');
 const { sendEmailWithProvider, decodeHtmlEntities } = require('../utils/emailSenders.js');
+const { createOperationController, createOperationRegistry } = require('../utils/operationController.js');
 // HTML-to-plain-text conversion is no longer performed by the backend.
 // import { htmlToPlainText } from '../utils/htmlSanitizer.js';
 const { generateProfessionalEmailTemplate, validateEmailHtml, extractBodyContent } = require('../utils/emailTemplates.js');
+const { SUBJECT_MODES, getSubjectModeFromString, generateProfessionalSubject, normalizeSubject } = require('../utils/subjectGenerator.js');
+const { normalizeFromEmailMode, normalizeFromNameSelectionMode, selectSenderIdentity, FROM_EMAIL_MODES, FROM_NAME_MODES } = require('../utils/fromEmailSelection.js');
 // The following imports were required when we were performing CSS inlining
 // and HTML sanitization.  The requirements have changed: we now pass the
 // sender-provided HTML through untouched, exactly the same way the standalone
@@ -48,10 +51,14 @@ const { generateProfessionalEmailTemplate, validateEmailHtml, extractBodyContent
 const placeholderService = require('../services/placeholderService.js');
 const path = require('path');
 const fs = require('fs');
+const { getAttachmentsDirectory } = require('../utils/storagePaths.js');
 const cloudinary = require('cloudinary');
 const crypto = require('crypto');
+const SendingJob = require('../models/SendingJob.js');
+const { startSendingJob } = require('../services/sendingJobs.js');
 
 const router = express.Router();
+const operationRegistry = createOperationRegistry();
 
 const DEFAULT_SMTP_CONFIG = {
   name: '',
@@ -197,8 +204,21 @@ function replaceBracedPlaceholders(content, placeholders) {
   return replacedContent;
 }
 
+function parseAnalysisPayload(rawAnalysis) {
+  if (!rawAnalysis) return null;
+  if (typeof rawAnalysis === 'object') return rawAnalysis;
+  if (typeof rawAnalysis !== 'string') return null;
+  try {
+    return JSON.parse(rawAnalysis);
+  } catch (error) {
+    console.warn('[Email Send] Failed to parse analysis payload:', error.message);
+    return null;
+  }
+}
+
 // Multer setup for attachments
-const upload = multer({ dest: 'uploads/email_attachments/' });
+const attachmentsDirectory = getAttachmentsDirectory();
+const upload = multer({ dest: attachmentsDirectory });
 
 
 // Helper function to inject image into HTML body
@@ -272,7 +292,7 @@ function injectImageIntoHtml(htmlContent, bodyImageData, placeholders = {}) {
 // verification to catch typos/blocked ports before they attempt to send.
 router.post('/settings', authenticateToken, requireUser, async (req, res) => {
   try {
-    const { provider, smtp, aws, resend, fromEmail } = req.body;
+    const { provider, smtp, aws, resend, fromEmail, subjectMode, fromNameSelectionMode, fromEmailSelectionMode, senderIdentities } = req.body;
     const userId = req.user._id;
 
     console.log('[emailSettings] POST /settings called, provider=', provider);
@@ -319,6 +339,32 @@ router.post('/settings', authenticateToken, requireUser, async (req, res) => {
     doc.aws = aws || {};
     doc.resend = resend || {};
     doc.fromEmail = fromEmail || '';
+    if (fromNameSelectionMode) {
+      const mode = normalizeFromNameSelectionMode(fromNameSelectionMode);
+      doc.fromNameSelectionMode = mode;
+    } else if (fromEmailSelectionMode) {
+      const legacyMode = normalizeFromNameSelectionMode(fromEmailSelectionMode);
+      doc.fromNameSelectionMode = legacyMode;
+    }
+    if (fromEmailSelectionMode) {
+      const mode = normalizeFromEmailMode(fromEmailSelectionMode);
+      doc.fromEmailSelectionMode = mode;
+    }
+    if (subjectMode) {
+      const mode = getSubjectModeFromString(String(subjectMode).trim());
+      doc.subjectMode = mode;
+    }
+    if (Array.isArray(senderIdentities)) {
+      doc.senderIdentities = senderIdentities.map((identity) => ({
+        email: String(identity?.email || '').trim(),
+        name: String(identity?.name || '').trim(),
+        department: String(identity?.department || '').trim(),
+        role: String(identity?.role || '').trim(),
+        verified: identity?.verified !== false,
+        isActive: identity?.isActive !== false,
+        default: identity?.default === true,
+      })).filter((identity) => identity.email);
+    }
     doc.updatedAt = new Date();
     console.log('[emailSettings] Saving EmailProvider for user:', userId);
     await doc.save();
@@ -352,6 +398,8 @@ router.post('/settings', authenticateToken, requireUser, async (req, res) => {
       },
       resend: { apiKey: doc.resend?.apiKey || '' },
       fromEmail: doc.fromEmail || '',
+      fromNameSelectionMode: doc.fromNameSelectionMode || FROM_NAME_MODES.MANUAL,
+      subjectMode: doc.subjectMode || SUBJECT_MODES.MANUAL,
     };
 
     res.json({ success: true, message: 'Settings saved successfully. Use the test connection button to verify SMTP credentials.', settings });
@@ -397,11 +445,92 @@ router.get('/settings', authenticateToken, requireUser, async (req, res) => {
       },
       resend: { apiKey: doc.resend?.apiKey || '' },
       fromEmail: doc.fromEmail || '',
+      fromEmailSelectionMode: doc.fromEmailSelectionMode || FROM_EMAIL_MODES.MANUAL,
+      fromNameSelectionMode: doc.fromNameSelectionMode || FROM_NAME_MODES.MANUAL,
+      subjectMode: doc.subjectMode || SUBJECT_MODES.MANUAL,
+      senderIdentities: Array.isArray(doc.senderIdentities) ? doc.senderIdentities : [],
     };
 
     res.json({ settings });
   } catch (error) {
     res.status(500).json({ message: error.message });
+  }
+});
+
+router.post('/preview-from-email', authenticateToken, requireUser, async (req, res) => {
+  try {
+    const userId = req.user._id;
+    const { subject, body, bodyPlainText, attachments, recipientEmail, fromEmail, fromNameSelectionMode, analysis } = req.body;
+    const providerDoc = await EmailProvider.findOne({ userId });
+    const parsedAnalysis = parseAnalysisPayload(analysis);
+    if (!providerDoc) {
+      return res.status(400).json({ success: false, error: 'No email provider configured.' });
+    }
+
+    const normalizedAttachments = Array.isArray(attachments)
+      ? attachments.map((att) => ({
+          filename: String(att.filename || att.name || '').trim(),
+          contentType: String(att.contentType || att.type || '').trim(),
+        }))
+      : [];
+
+    const selection = selectSenderIdentity({
+      subject,
+      body,
+      bodyPlainText,
+      attachments: normalizedAttachments,
+      user: req.user,
+      providerDoc,
+      recipient: { email: recipientEmail || fromEmail || req.user?.email || '' },
+      analysis: parsedAnalysis,
+    });
+
+    res.json({ success: true, selection });
+  } catch (error) {
+    console.error('[Email Send] Preview sender error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+router.post('/subject-preview', authenticateToken, requireUser, async (req, res) => {
+  try {
+    const userId = req.user._id;
+    const { body, bodyPlainText, ctaText, ctaLink, fromName, fromEmail, attachments, analysis } = req.body;
+    const providerDoc = await EmailProvider.findOne({ userId });
+    const parsedAnalysis = parseAnalysisPayload(analysis);
+    if (!providerDoc) {
+      return res.status(400).json({ success: false, error: 'No email provider configured.' });
+    }
+
+    const normalizedAttachments = Array.isArray(attachments)
+      ? attachments.map((att) => ({
+          name: String(att.name || att.filename || '').trim(),
+          type: String(att.type || att.contentType || '').trim(),
+        }))
+      : [];
+
+    const subject = normalizeSubject(
+      generateProfessionalSubject({
+        body,
+        bodyPlainText,
+        attachments: normalizedAttachments,
+        ctaText,
+        ctaLink,
+        fromName,
+        fromEmail,
+        businessInfo: req.user?.businessInfo,
+        analysis: parsedAnalysis,
+      }) || ''
+    );
+
+    res.json({
+      success: true,
+      subject,
+      subjectMode: getSubjectModeFromString(providerDoc.subjectMode || SUBJECT_MODES.MANUAL),
+    });
+  } catch (error) {
+    console.error('[Email Send] Subject preview error:', error);
+    res.status(500).json({ success: false, error: error.message });
   }
 });
 
@@ -489,6 +618,32 @@ router.post('/settings/test', authenticateToken, requireUser, async (req, res) =
   }
 });
 
+router.post('/cancel', authenticateToken, requireUser, async (req, res) => {
+  try {
+    const userId = req.user._id;
+    const jobId = req.body?.jobId;
+    if (jobId) {
+      const job = await SendingJob.findOne({ _id: jobId, userId });
+      if (!job) return res.status(404).json({ success: false, error: 'Sending job not found' });
+      if (!['Completed', 'Failed', 'Cancelled', 'Partially Cancelled'].includes(job.status)) {
+        job.cancellationRequested = true;
+        job.cancellationRequestedAt = new Date();
+        job.status = 'Cancellation Requested';
+        await job.save();
+      }
+      return res.json({ success: true, cancellationRequested: true, job });
+    }
+    const controller = operationRegistry.get(String(userId));
+    if (!controller) {
+      return res.json({ success: true, cancelled: false, message: 'No active send operation found.' });
+    }
+    controller.cancel('cancelled by user');
+    res.json({ success: true, cancelled: true, message: 'Send operation cancelled.' });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // =====================
 // SEND EMAIL - PROFESSIONAL PLACEHOLDER SYSTEM
 // =====================
@@ -497,8 +652,48 @@ router.post('/settings/test', authenticateToken, requireUser, async (req, res) =
 router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload.array('attachments'), async (req, res) => {
   try {
     const userId = req.user._id;
-    const { to, bcc, subject, body, bodyPlainText, replyTo, fromName, fromEmail, bodyImage, ctaText, ctaLink, htmlAlignment, htmlMarginTop, htmlMarginBottom } = req.body;
+    {
+    const toValue = req.body.to;
+    const bccValue = req.body.bcc;
+    const recipients = [
+      ...(typeof toValue === 'string' ? toValue.split(/,|\n/) : Array.isArray(toValue) ? toValue : []),
+      ...(typeof bccValue === 'string' ? bccValue.split(/,|\n/) : Array.isArray(bccValue) ? bccValue : []),
+    ].map(value => String(value).trim()).filter(value => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value));
+    const uniqueRecipients = [...new Set(recipients)];
+    if (uniqueRecipients.length === 0) return res.status(400).json({ success: false, error: 'At least one valid recipient email is required' });
+    if (req.body.idempotencyKey) {
+      const existing = await SendingJob.findOne({ userId, channel: 'email', idempotencyKey: req.body.idempotencyKey });
+      if (existing) return res.json({ success: true, queued: true, jobId: existing._id, status: existing.status });
+    }
+    const jobAttachments = (req.files || []).map(file => ({
+      filename: file.originalname,
+      path: file.path,
+      contentType: file.mimetype,
+    }));
+    const job = await SendingJob.create({
+      userId,
+      channel: 'email',
+      status: 'Queued',
+      idempotencyKey: req.body.idempotencyKey || null,
+      payload: {
+        subject: req.body.subject || '',
+        body: req.body.body || '',
+        bodyPlainText: req.body.bodyPlainText || '',
+        ctaText: req.body.ctaText || null,
+        ctaLink: req.body.ctaLink || null,
+        replyTo: req.body.replyTo || null,
+        fromName: req.body.fromName || null,
+        fromEmail: req.body.fromEmail || null,
+        attachments: jobAttachments,
+      },
+      recipients: uniqueRecipients.map(recipient => ({ recipient, status: 'Queued' })),
+    });
+    await startSendingJob(job._id);
+    return res.status(202).json({ success: true, queued: true, jobId: job._id, status: job.status, total: uniqueRecipients.length });
+    }
+    const { to, bcc, subject, body, bodyPlainText, replyTo, fromName, fromEmail, bodyImage, ctaText, ctaLink, htmlAlignment, htmlMarginTop, htmlMarginBottom, subjectMode, fromNameSelectionMode, fromEmailSelectionMode, analysis } = req.body;
     const timezone = req.body.timezone || 'UTC';
+    const parsedAnalysis = parseAnalysisPayload(analysis);
     const files = req.files || [];
     
     console.log('\n\n⚠️⚠️⚠️ [Email Send] CRITICAL EXTRACTION CHECK ⚠️⚠️⚠️');
@@ -510,12 +705,26 @@ router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload
     console.log('⚠️⚠️⚠️ END CRITICAL CHECK ⚠️⚠️⚠️\n');
     
     // Validate required fields
-    console.log('[Email Send] Required fields check:', { hasSubject: !!subject });
-    if (!subject) {
-      console.error('[Email Send] Validation failed: Subject missing');
-      return res.status(400).json({ success: false, error: 'Subject is required' });
+    const providerDoc = await EmailProvider.findOne({ userId });
+    if (!providerDoc) {
+      return res.status(400).json({ success: false, error: 'No email provider configured.' });
     }
-    
+
+    const requestedSubjectMode = getSubjectModeFromString(subjectMode || providerDoc.subjectMode || SUBJECT_MODES.MANUAL);
+    const requestedFromNameSelectionMode = normalizeFromNameSelectionMode(fromNameSelectionMode || providerDoc.fromNameSelectionMode || providerDoc.fromEmailSelectionMode || FROM_NAME_MODES.MANUAL);
+    const requestedFromEmailSelectionMode = normalizeFromEmailMode(fromEmailSelectionMode || providerDoc.fromEmailSelectionMode || providerDoc.subjectMode || FROM_EMAIL_MODES.MANUAL);
+    const manualSubject = subject && String(subject).trim().length > 0;
+    console.log('[Email Send] Required fields check:', { subjectMode: requestedSubjectMode, hasSubject: manualSubject });
+    if (!manualSubject && requestedSubjectMode === SUBJECT_MODES.MANUAL) {
+      console.error('[Email Send] Validation failed: Subject missing in Manual mode');
+      return res.status(400).json({ success: false, error: 'Subject is required in Manual mode' });
+    }
+
+    const normalizeManualSubject = (value) => {
+      if (!value || typeof value !== 'string') return '';
+      return String(value).trim().replace(/\r?\n+/g, ' ').replace(/\s+/g, ' ');
+    };
+
     const hasBody = body && body.trim().length > 0 && body.trim() !== '<p><br></p>';
     const hasPlainText = bodyPlainText && bodyPlainText.trim().length > 0;
     const hasCtaLink = ctaLink && ctaLink.trim().length > 0;
@@ -540,12 +749,6 @@ router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload
     if (!hasBody && !hasPlainText && !hasImage && !hasCtaLink) {
       console.error('[Email Send] Validation failed: No content provided', { hasBody, hasPlainText, hasImage, hasCtaLink });
       return res.status(400).json({ success: false, error: 'Please provide at least one of: email body, plain text, image, or CTA link' });
-    }
-    
-    // Get email provider
-    const providerDoc = await EmailProvider.findOne({ userId });
-    if (!providerDoc) {
-      return res.status(400).json({ success: false, error: 'No email provider configured.' });
     }
     
     // Upload image to Cloudinary if provided
@@ -623,6 +826,22 @@ router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload
       attachmentDetails: attachments.map(a => ({ filename: a.filename, path: a.path, contentType: a.contentType })),
     });
 
+    let generatedSubject = '';
+    if (!manualSubject) {
+      generatedSubject = normalizeSubject(generateProfessionalSubject({
+        body,
+        bodyPlainText,
+        attachments,
+        ctaText,
+        ctaLink,
+        fromName,
+        fromEmail,
+        businessInfo: req.user?.businessInfo,
+        analysis: parsedAnalysis,
+      }) || buildFallbackSubject(req.user?.businessInfo?.businessName || fromName || fromEmail));
+      console.log('[Email Send] Auto-generated subject:', generatedSubject, 'mode:', requestedSubjectMode);
+    }
+
     // Build a unique ordered list of recipients (to + bcc) to prevent
     // duplicate deliveries.  If the same address appears in both lists it
     // will only be processed once.  Each recipient will be sent an
@@ -662,292 +881,146 @@ router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload
       console.warn('[Email Send] Failed to emit start event:', emitErr.message);
     }
 
+    const operationController = createOperationController();
+    operationRegistry.set(String(userId), operationController);
+
     // Counters and result collection
     let successCount = 0;
     let failureCount = 0;
     const results = [];
+    const concurrency = Math.min(4, Math.max(2, uniqueRecipients.length || 1));
 
-    for (const recipientData of uniqueRecipients) {
-      try {
-        const recipientEmail = recipientData.email;
-        const isTo = recipientData.type === 'to';
+    for (let startIndex = 0; startIndex < uniqueRecipients.length; startIndex += concurrency) {
+      operationController.throwIfCancelled();
+      const chunk = uniqueRecipients.slice(startIndex, startIndex + concurrency);
+      const chunkResults = await Promise.all(chunk.map(async (recipientData) => {
+        operationController.throwIfCancelled();
+        try {
+          const recipientEmail = recipientData.email;
+          const isTo = recipientData.type === 'to';
 
-        // Extract recipient info from email
-        const emailLocalPart = recipientEmail.split('@')[0];
-        const recipientName = capitalize(emailLocalPart.split('.')[0] || emailLocalPart);
-        const recipientDomain = recipientEmail.split('@')[1];
-        
-        // Determine mailing fields for this recipient.  We send an individual
-        // message to each address so that placeholders remain accurate and to
-        // avoid duplicates.  BCC recipients should never see other BCC addresses
-        // but should see the To list if one exists.  To recipients only see
-        // themselves.
-        // For personalization purposes we send each recipient their own
-        // message and never reveal any of the other addresses.  This means
-        // every mail has exactly one 'To' address and an empty BCC list.  It
-        // prevents duplicate deliveries (the root cause of the reported bug).
-        const toField = [recipientEmail];
-        const bccField = [];
-        const recipientDomainName = capitalize(recipientDomain.split('.')[0]);
-        
-        // Get current date/time
-        const currentDate = new Date().toLocaleDateString();
-        const currentTime = new Date().toLocaleTimeString();
-        
-        // Build braced placeholder map (professional sender style)
-        // Includes ALL professional system placeholders
-        const placeholderMap = {
-          'RECIPIENT_NAME': recipientName,
-          'RECIPIENT_EMAIL': recipientEmail,
-          'RECIPIENT_DOMAIN': recipientDomain,
-          'RECIPIENT_DOMAIN_NAME': recipientDomainName,
-          'RECIPIENT_BASE64_EMAIL': encodeBase64(recipientEmail),
-          'CURRENT_DATE': currentDate,
-          'CURRENT_TIME': currentTime,
-          'RANDOM_NUMBER10': generateRandom10DigitNumber(),
-          'RANDOM_STRING': generateRandomString(),
-          'RANDOM_MD5': generateRandomMD5(),
-          'RANDOM_PATH': generateRandomPath(),
-          'RANDLINK': generateRandomLink(),
-          'FAKE_COMPANY': generateFakeCompanyName(),
-          'FAKE_COMPANY_EMAIL': generateFakeCompanyEmail(),
-          'FAKE_COMPANY_EMAIL_AND_FULLNAME': generateFakeCompanyEmailAndFullName(),
-        };
-        
-        // Replace braced placeholders in subject and body
-        let renderedSubject = replaceBracedPlaceholders(subject, placeholderMap);
-        let renderedBody = replaceBracedPlaceholders(body || '', placeholderMap);
-        // 🔧 If any placeholders produced escaped HTML (e.g. &lt; &gt;), decode them now
-        if (typeof renderedBody === 'string') {
-          const beforeDecode = renderedBody;
-          renderedBody = decodeHtmlEntities(renderedBody);
-          if (beforeDecode !== renderedBody) {
-            console.log('[Email Send] 🔧 decoded placeholders in HTML body (escaped entities removed)');
+          // Extract recipient info from email
+          const emailLocalPart = recipientEmail.split('@')[0];
+          const recipientName = capitalize(emailLocalPart.split('.')[0] || emailLocalPart);
+          const recipientDomain = recipientEmail.split('@')[1];
+          
+          // Determine mailing fields for this recipient.  We send an individual
+          // message to each address so that placeholders remain accurate and to
+          // avoid duplicates.  BCC recipients should never see other BCC addresses
+          // but should see the To list if one exists.  To recipients only see
+          // themselves.
+          const toField = [recipientEmail];
+          const bccField = [];
+          const recipientDomainName = capitalize(recipientDomain.split('.')[0]);
+          
+          const currentDate = new Date().toLocaleDateString();
+          const currentTime = new Date().toLocaleTimeString();
+          
+          const placeholderMap = {
+            'RECIPIENT_NAME': recipientName,
+            'RECIPIENT_EMAIL': recipientEmail,
+            'RECIPIENT_DOMAIN': recipientDomain,
+            'RECIPIENT_DOMAIN_NAME': recipientDomainName,
+            'RECIPIENT_BASE64_EMAIL': encodeBase64(recipientEmail),
+            'CURRENT_DATE': currentDate,
+            'CURRENT_TIME': currentTime,
+            'RANDOM_NUMBER10': generateRandom10DigitNumber(),
+            'RANDOM_STRING': generateRandomString(),
+            'RANDOM_MD5': generateRandomMD5(),
+            'RANDOM_PATH': generateRandomPath(),
+            'RANDLINK': generateRandomLink(),
+            'FAKE_COMPANY': generateFakeCompanyName(),
+            'FAKE_COMPANY_EMAIL': generateFakeCompanyEmail(),
+            'FAKE_COMPANY_EMAIL_AND_FULLNAME': generateFakeCompanyEmailAndFullName(),
+          };
+          
+          let renderedSubject = subject ? normalizeManualSubject(replaceBracedPlaceholders(subject, placeholderMap)) : '';
+          if (!renderedSubject) {
+            renderedSubject = generatedSubject;
           }
-        }
-        // 📌 INJECT BODY IMAGE IF PRESENT (and after placeholders so link can use them)
-        if (bodyImageObj) {
-          renderedBody = injectImageIntoHtml(renderedBody, bodyImageObj, placeholderMap);
-          console.log('[Email Send] Body image injected into HTML for recipient', recipientEmail);
-        }
+          let renderedBody = replaceBracedPlaceholders(body || '', placeholderMap);
+          if (typeof renderedBody === 'string') {
+            const beforeDecode = renderedBody;
+            renderedBody = decodeHtmlEntities(renderedBody);
+            if (beforeDecode !== renderedBody) {
+              console.log('[Email Send] 🔧 decoded placeholders in HTML body (escaped entities removed)');
+            }
+          }
+          if (bodyImageObj) {
+            renderedBody = injectImageIntoHtml(renderedBody, bodyImageObj, placeholderMap);
+            console.log('[Email Send] Body image injected into HTML for recipient', recipientEmail);
+          }
 
-        let renderedPlainText = bodyPlainText ? replaceBracedPlaceholders(bodyPlainText, placeholderMap) : null;
-        // if there is no plain text but we have an image URL or link, provide a simple fallback
-        if (!renderedPlainText && bodyImageObj) {
-          const textParts = [];
-          if (bodyImageObj.url) textParts.push(`Image: ${bodyImageObj.url}`);
-          if (bodyImageObj.link) textParts.push(`Link: ${bodyImageObj.link}`);
-          renderedPlainText = textParts.join(' ');
-        }
-        let renderedCtaText = ctaText ? replaceBracedPlaceholders(ctaText, placeholderMap) : null;
-        let renderedCtaLink = ctaLink ? replaceBracedPlaceholders(ctaLink, placeholderMap) : null;
-        // ✅ CRITICAL Fix: Replace placeholders in FROM fields and REPLY-TO
-        let renderedFromName = fromName ? replaceBracedPlaceholders(fromName, placeholderMap) : null;
-        let renderedFromEmail = fromEmail ? replaceBracedPlaceholders(fromEmail, placeholderMap) : null;
-        let renderedReplyTo = replyTo ? replaceBracedPlaceholders(replyTo, placeholderMap) : null;
-        
-        console.log(`[Email Send] Rendering for ${recipientEmail}: subject="${renderedSubject.substring(0, 50)}..."`);
-        console.log(`[Email Send] Rendered CTA for ${recipientEmail}:`, { 
-          ctaText: renderedCtaText || 'none', 
-          ctaLink: renderedCtaLink || 'none' 
-        });
-        console.log(`[Email Send] Rendered Plain Text for ${recipientEmail}:`, {
-          length: renderedPlainText?.length || 0,
-          preview: renderedPlainText?.substring(0, 100) || 'AUTO-GENERATED FROM HTML'
-        });
-        console.log(`[Email Send] Rendered FROM fields for ${recipientEmail}:`, { 
-          fromName: renderedFromName || 'NOT SET', 
-          fromEmail: renderedFromEmail || 'NOT SET',
-          replyTo: renderedReplyTo || 'NOT SET'
-        });
-        
-        // Image injection is disabled – we no longer modify the HTML at all.
-        // renderedBody = injectImageIntoHtml(renderedBody, bodyImageObj, placeholderMap);
-        
-        // Wrap the sender-provided HTML in a professional email template structure.
-        // This ensures proper DOCTYPE, meta tags, charset, and outer container
-        // for consistent rendering across all email clients (Gmail, Outlook, etc.).
-        // The user's HTML content becomes the inner 'content' of the template.
-        
-        // 🔍 DIAGNOSTIC: Before template wrapping (decode entities to check real content)
-        const decodedBefore = decodeHtmlEntities(renderedBody || '');
-        console.log(`[Email Send] 🔍 HTML BEFORE TEMPLATE WRAPPING for ${recipientEmail}:`, {
-          length: decodedBefore.length,
-          hasDoctype: decodedBefore.includes('<!DOCTYPE') ? 'YES' : 'NO',
-          hasTableTag: decodedBefore.includes('<table') ? 'YES' : 'NO',
-          hasStyleAttr: decodedBefore.includes('style=') ? 'YES' : 'NO',
-          hasEscapedHtml: (decodedBefore.includes('&lt;') || decodedBefore.includes('&gt;')) ? 'YES - STILL ESCAPED' : 'NO',
-          lineCount: decodedBefore.split('\n').length || 0,
-          preview_first200: decodedBefore.substring(0, 200) || 'EMPTY',
-          preview_last200: decodedBefore.substring(Math.max(0, decodedBefore.length - 200)) || 'EMPTY',
-        });
-        
-        // ✅ CRITICAL FIX: If the HTML is already a complete document (has DOCTYPE, html, body tags),
-        // send it as-is without ANY wrapping. The wrapper was causing the original HTML
-        // to be corrupted by being wrapped inside paragraphs.
-        const isCompleteDocument = decodedBefore.includes('<!DOCTYPE') && 
-                                    decodedBefore.includes('<html') && 
-                                    decodedBefore.includes('<body');
-        
-        if (isCompleteDocument) {
-          console.log('[Email Send] ✅ Complete HTML document detected - sending as-is WITHOUT wrapper');
-          // Use the decoded version directly, no template wrapping
-          renderedBody = decodedBefore;
-        } else {
-          // For fragments, apply the template wrapper
-            console.log('[Email Send] HTML fragment detected - wrapping in professional email template');
-            // If the fragment accidentally contains a full document, extract only the inner body
+          let renderedPlainText = bodyPlainText ? replaceBracedPlaceholders(bodyPlainText, placeholderMap) : null;
+          if (!renderedPlainText && bodyImageObj) {
+            const textParts = [];
+            if (bodyImageObj.url) textParts.push(`Image: ${bodyImageObj.url}`);
+            if (bodyImageObj.link) textParts.push(`Link: ${bodyImageObj.link}`);
+            renderedPlainText = textParts.join(' ');
+          }
+          let renderedCtaText = ctaText ? replaceBracedPlaceholders(ctaText, placeholderMap) : null;
+          let renderedCtaLink = ctaLink ? replaceBracedPlaceholders(ctaLink, placeholderMap) : null;
+          let renderedFromName = fromName ? replaceBracedPlaceholders(fromName, placeholderMap) : null;
+          let renderedFromEmail = fromEmail ? replaceBracedPlaceholders(fromEmail, placeholderMap) : null;
+          let renderedReplyTo = replyTo ? replaceBracedPlaceholders(replyTo, placeholderMap) : null;
+
+          const selection = selectSenderIdentity({
+            subject: renderedSubject,
+            body: renderedBody,
+            bodyPlainText: renderedPlainText,
+            attachments: attachments.map(att => ({ filename: att.filename, contentType: att.contentType })),
+            user: req.user,
+            providerDoc,
+            recipient: { email: recipientEmail },
+            fromNameSelectionMode: requestedFromNameSelectionMode,
+            analysis: parsedAnalysis,
+          });
+
+          const shouldAutoSelectFromEmail = requestedFromEmailSelectionMode === FROM_EMAIL_MODES.PREVIEW;
+          const shouldAutoSelectFromName = requestedFromNameSelectionMode === FROM_NAME_MODES.PREVIEW || requestedFromNameSelectionMode === FROM_NAME_MODES.HIDDEN;
+          const senderSelectionMethod = requestedFromEmailSelectionMode === FROM_EMAIL_MODES.PREVIEW
+            ? 'Preview'
+            : 'Manual';
+
+          if (shouldAutoSelectFromEmail) {
+            renderedFromEmail = selection.fromEmail;
+          }
+          if (shouldAutoSelectFromName) {
+            renderedFromName = selection.fromName;
+          }
+          
+          const decodedBefore = decodeHtmlEntities(renderedBody || '');
+          const isCompleteDocument = decodedBefore.includes('<!DOCTYPE') && decodedBefore.includes('<html') && decodedBefore.includes('<body');
+          
+          if (isCompleteDocument) {
+            renderedBody = decodedBefore;
+          } else {
             let contentToWrap = renderedBody;
             if (/<!DOCTYPE/i.test(renderedBody) || /<html/i.test(renderedBody)) {
               contentToWrap = extractBodyContent(renderedBody);
-              console.log('[Email Send] 🔧 Extracted inner <body> for wrapping to avoid nested documents');
             }
             const templateWrappedHtml = generateProfessionalEmailTemplate(contentToWrap);
-            // Decode after wrapping as well in case the user HTML contained escaped segments
-            let decodedWrapped = decodeHtmlEntities(templateWrappedHtml);
-            if (decodedWrapped !== templateWrappedHtml) {
-              console.log('[Email Send] 🔧 decoded escaped entities introduced during wrapping');
-            }
-            renderedBody = decodedWrapped;
-        }
-        
-        // 🔍 DIAGNOSTIC: After template processing
-        const decodedAfter = decodeHtmlEntities(renderedBody || '');
-        console.log(`[Email Send] 🔍 HTML FINAL for ${recipientEmail}:`, {
-          length: decodedAfter.length,
-          hasDoctype: decodedAfter.includes('<!DOCTYPE') ? 'YES' : 'NO',
-          hasNestedTables: (decodedAfter.match(/<table/g) || []).length,
-          hasStyleAttr: decodedAfter.includes('style=') ? 'YES' : 'NO',
-          hasEscapedHtml: (decodedAfter.includes('&lt;') || decodedAfter.includes('&gt;')) ? 'YES - CORRUPTED' : 'NO',
-          lineCount: decodedAfter.split('\n').length || 0,
-          preview_first200: decodedAfter.substring(0, 200) || 'EMPTY',
-          preview_last200: decodedAfter.substring(Math.max(0, decodedAfter.length - 200)) || 'EMPTY',
-        });
-
-        // Auto-generate plain text if not provided (disabled)
-        // if (!renderedPlainText) {
-        //   renderedPlainText = htmlToPlainText(renderedBody);
-        // }
-
-        // 🔧 DIAGNOSTIC: Before plain text cleanup in routes
-        const beforeCleanupRoute = renderedPlainText || '';
-        const beforeLinesRoute = beforeCleanupRoute.split('\n');
-        const blankLineCountRoute = beforeLinesRoute.filter(line => line.trim().length === 0).length;
-        console.log(`[Email Send] 🔧 PLAIN TEXT BEFORE CLEANUP:`, {
-          totalLength: beforeCleanupRoute.length,
-          totalLines: beforeLinesRoute.length,
-          blankLines: blankLineCountRoute,
-          consec_newlines: (beforeCleanupRoute.match(/\n\n+/g) || []).length,
-          preview: beforeCleanupRoute.substring(0, 80),
-        });
-        
-        // ✅ CRITICAL: Preserve original formatting while cleaning excess whitespace
-        // Only collapse 3+ consecutive newlines to 2, preserve 1-2 blank lines for readability
-        renderedPlainText = renderedPlainText
-          .replace(/\n\n\n+/g, '\n\n')  // Collapse 3+ newlines to 2 (preserve structure)
-          .replace(/[ \t]+$/gm, '')  // Remove trailing spaces from each line
-          .trim();  // Remove leading/trailing whitespace
-        
-        // 🔧 DIAGNOSTIC: After cleanup
-        const afterCleanupRoute = renderedPlainText;
-        const afterLinesRoute = afterCleanupRoute.split('\n');
-        console.log(`[Email Send] 🔧 PLAIN TEXT AFTER CLEANUP:`, {
-          totalLength: afterCleanupRoute.length,
-          totalLines: afterLinesRoute.length,
-          blankLines: (afterLinesRoute.filter(line => line.trim().length === 0).length),
-          reduction_chars: (beforeCleanupRoute.length - afterCleanupRoute.length),
-          preview: afterCleanupRoute.substring(0, 80),
-        });
-        
-        // Send email
-        const result = await sendEmailWithProvider({
-          providerDoc,
-          to: toField,
-          bcc: bccField,
-          subject: renderedSubject,
-          body: renderedBody,
-          bodyPlainText: renderedPlainText,
-          ctaText: renderedCtaText,
-          ctaLink: renderedCtaLink,
-          replyTo: renderedReplyTo,
-          fromName: renderedFromName,
-          fromEmail: renderedFromEmail,
-          attachments: attachments.map(att => {
-            // helper: ensure attachment name has safe/expected extension and no illegal characters
-            const normalizeFilename = (name, contentType) => {
-              if (!name) return name;
-              // strip path characters and collapse spaces
-              let clean = name.replace(/[\/]/g, '_').replace(/\s+/g, '_');
-              // remove characters that may cause provider errors
-              clean = clean.replace(/@/g, '_');
-              // strip trailing .com/.net tokens that might have remained
-              clean = clean.replace(/\.com$/i, '').replace(/\.net$/i, '');
-              const mapping = {
-                'application/pdf': 'pdf',
-                'image/jpeg': 'jpg',
-                'image/png': 'png',
-                'image/gif': 'gif',
-                'application/msword': 'doc',
-                'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
-              };
-              const ext = mapping[contentType];
-              if (ext) {
-                if (!clean.toLowerCase().endsWith('.' + ext)) {
-                  clean = clean + '.' + ext;
-                }
-              }
-              // trim trailing dot
-              clean = clean.replace(/\.$/, '');
-              return clean;
-            };
-            let newName = replaceBracedPlaceholders(att.filename || '', placeholderMap);
-            newName = normalizeFilename(newName, att.contentType);
-            return { ...att, filename: newName };
-          }),
-        });
-        if (result.success) {
-          successCount++;
-        } else {
-          failureCount++;
-          console.error('[Email Send] Provider reported failure for', recipientEmail, 'error:', result.error);
-        }
-        
-        results.push({
-          email: recipientEmail,
-          success: result.success,
-          error: result.error || null,
-        });
-        
-        // Emit real-time progress to the user's socket room
-        try {
-          const io = req.app.get('io');
-          const total = uniqueRecipients.length;
-          const successful = results.filter(r => r.success).length;
-          const failed = results.filter(r => !r.success).length;
-          const remaining = total - (successful + failed);
-          if (io) {
-            io.to(String(userId)).emit('email-send-progress', {
-              total,
-              successful,
-              failed,
-              remaining,
-              last: {
-                email: recipientEmail,
-                subject: renderedSubject,
-                smtpUsed: result.smtpUsed || null,
-                success: result.success,
-                error: result.error || null,
-                sentAt: new Date().toISOString(),
-              },
-            });
+            renderedBody = decodeHtmlEntities(templateWrappedHtml);
           }
-        } catch (emitErr) {
-          console.warn('[Email Send] Failed to emit progress event:', emitErr.message);
-        }
-        // Log email
-        try {
-          await EmailLog.create({
-            userId,
+          
+          renderedPlainText = renderedPlainText
+            .replace(/\n\n\n+/g, '\n\n')
+            .replace(/[ \t]+$/gm, '')
+            .trim();
+          
+          if (requestedFromEmailSelectionMode === FROM_EMAIL_MODES.PREVIEW) {
+            return {
+              email: recipientEmail,
+              success: true,
+              preview: true,
+              selectedFromEmail: renderedFromEmail,
+              selectedFromName: renderedFromName,
+              selectionReason: selection.selectionReason,
+            };
+          }
+
+          const result = await sendEmailWithProvider({
+            providerDoc,
             to: toField,
             bcc: bccField,
             subject: renderedSubject,
@@ -955,29 +1028,151 @@ router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload
             bodyPlainText: renderedPlainText,
             ctaText: renderedCtaText,
             ctaLink: renderedCtaLink,
-            attachments: attachments.map(a => a.path),
-            replyTo,
-            fromName,
-            provider: providerDoc.provider,
-            smtpUsed: result.smtpUsed || null,
-            status: result.success ? 'Success' : 'Failed',
-            error: result.error || null,
-            sentAt: new Date(),
+            replyTo: renderedReplyTo,
+            fromName: renderedFromName,
+            fromEmail: renderedFromEmail,
+            operationController,
+            attachments: attachments.map(att => {
+              const normalizeFilename = (name, contentType) => {
+                if (!name) return name;
+                let clean = name.replace(/[\/]/g, '_').replace(/\s+/g, '_');
+                clean = clean.replace(/@/g, '_');
+                clean = clean.replace(/\.com$/i, '').replace(/\.net$/i, '');
+                const mapping = {
+                  'application/pdf': 'pdf',
+                  'image/jpeg': 'jpg',
+                  'image/png': 'png',
+                  'image/gif': 'gif',
+                  'application/msword': 'doc',
+                  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+                };
+                const ext = mapping[contentType];
+                if (ext && !clean.toLowerCase().endsWith('.' + ext)) {
+                  clean = clean + '.' + ext;
+                }
+                clean = clean.replace(/\.$/, '');
+                return clean;
+              };
+              let newName = replaceBracedPlaceholders(att.filename || '', placeholderMap);
+              newName = normalizeFilename(newName, att.contentType);
+              return { ...att, filename: newName };
+            }),
           });
-        } catch (logError) {
-          console.error('Failed to log email:', logError);
+
+          if (result.success) {
+            successCount++;
+          } else {
+            failureCount++;
+            console.error('[Email Send] Provider reported failure for', recipientEmail, 'error:', result.error);
+          }
+
+          const outcome = {
+            email: recipientEmail,
+            success: result.success,
+            error: result.error || null,
+          };
+
+          try {
+            const io = req.app.get('io');
+            const total = uniqueRecipients.length;
+            const successful = results.filter(r => r.success).length + (result.success ? 1 : 0);
+            const failed = results.filter(r => !r.success).length + (!result.success ? 1 : 0);
+            const remaining = total - (successful + failed);
+            if (io) {
+              io.to(String(userId)).emit('email-send-progress', {
+                total,
+                successful,
+                failed,
+                remaining,
+                last: {
+                  email: recipientEmail,
+                  subject: renderedSubject,
+                  smtpUsed: result.smtpUsed || null,
+                  success: result.success,
+                  error: result.error || null,
+                  sentAt: new Date().toISOString(),
+                },
+              });
+            }
+          } catch (emitErr) {
+            console.warn('[Email Send] Failed to emit progress event:', emitErr.message);
+          }
+
+          try {
+            await EmailLog.create({
+              userId,
+              to: toField,
+              bcc: bccField,
+              subject: renderedSubject,
+              body: renderedBody,
+              bodyPlainText: renderedPlainText,
+              ctaText: renderedCtaText,
+              ctaLink: renderedCtaLink,
+              attachments: attachments.map(a => a.path),
+              replyTo: renderedReplyTo || replyTo,
+              fromName: renderedFromName || fromName,
+              fromEmail: renderedFromEmail || fromEmail || providerDoc.fromEmail,
+              provider: providerDoc.provider,
+              smtpUsed: result.smtpUsed || null,
+              senderSelectionMethod: requestedFromEmailSelectionMode === FROM_EMAIL_MODES.PREVIEW
+                ? 'Preview'
+                : 'Manual',
+              status: result.success ? 'Success' : 'Failed',
+              error: result.error || null,
+              subjectGenerationMethod: manualSubject ? SUBJECT_MODES.MANUAL : requestedSubjectMode,
+              sentAt: new Date(),
+            });
+          } catch (logError) {
+            console.error('Failed to log email:', logError);
+          }
+
+          return outcome;
+        } catch (error) {
+          if (operationController.isCancelled()) {
+            return {
+              email: recipientData.email,
+              success: false,
+              error: operationController.reason || 'cancelled',
+              cancelled: true,
+            };
+          }
+          failureCount++;
+          console.error(`Error sending to ${recipientData.email}:`, error.message);
+          return {
+            email: recipientData.email,
+            success: false,
+            error: error.message,
+          };
         }
-      } catch (error) {
-        failureCount++;
-        results.push({
-          email: recipientData.email,
-          success: false,
-          error: error.message,
-        });
-        console.error(`Error sending to ${recipientData.email}:`, error.message);
+      }));
+
+      if (operationController.isCancelled()) {
+        break;
       }
+
+      results.push(...chunkResults);
     }
     
+    const cancelled = operationController.isCancelled();
+    if (cancelled) {
+      try {
+        const io = req.app.get('io');
+        if (io) {
+          io.to(String(userId)).emit('email-send-cancelled', {
+            total: uniqueRecipients.length,
+            successful: results.filter(r => r.success).length,
+            failed: results.filter(r => !r.success).length,
+            cancelled: true,
+            reason: operationController.reason || 'cancelled',
+          });
+        }
+      } catch (emitErr) {
+        console.warn('[Email Send] Failed to emit cancellation event:', emitErr.message);
+      }
+    }
+
+    operationRegistry.delete(String(userId));
+
     // compute and log final counts using the results array to ensure they reflect
     // actual delivery attempts (counters may become stale if exception paths
     // are added later)
@@ -993,7 +1188,8 @@ router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload
 
     // overall success if at least one recipient was delivered
     const responseObj = {
-      success: actualSuccess > 0,
+      success: cancelled ? false : actualSuccess > 0,
+      cancelled,
       summary: {
         total: actualTotal,
         successful: actualSuccess,
@@ -1003,7 +1199,9 @@ router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload
     };
 
     // attach error messages only when appropriate
-    if (actualSuccess === 0) {
+    if (cancelled) {
+      responseObj.error = 'Sending was cancelled.';
+    } else if (actualSuccess === 0) {
       responseObj.error = `Failed to send to all ${actualTotal} recipient${actualTotal === 1 ? '' : 's'}`;
     } else if (actualFailed > 0) {
       responseObj.error = `Failed to send to ${actualFailed} recipient${actualFailed === 1 ? '' : 's'}`;
@@ -1013,11 +1211,13 @@ router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload
     try {
       const io = req.app.get('io');
       if (io) {
-        io.to(String(userId)).emit('email-send-complete', {
+        io.to(String(userId)).emit(cancelled ? 'email-send-cancelled' : 'email-send-complete', {
           total: responseObj.summary.total,
           successful: responseObj.summary.successful,
           failed: responseObj.summary.failed,
           results: responseObj.results,
+          cancelled,
+          reason: operationController.reason || 'cancelled',
         });
       }
     } catch (emitErr) {
@@ -1032,6 +1232,10 @@ router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload
       });
     });
   } catch (error) {
+    const userId = req.user?._id;
+    if (userId) {
+      operationRegistry.delete(String(userId));
+    }
     console.error('[Email Send] Unhandled error:', {
       message: error.message,
       stack: error.stack,
@@ -1061,6 +1265,43 @@ router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload
 router.post('/send-bulk', authenticateToken, requireUser, requireAuthorizedIp, upload.array('attachments'), async (req, res) => {
   try {
     const userId = req.user._id;
+    let recipientsPayload = req.body.recipients;
+    if (typeof recipientsPayload === 'string') {
+      try { recipientsPayload = JSON.parse(recipientsPayload); } catch (_) { recipientsPayload = []; }
+    }
+    if (Array.isArray(recipientsPayload) && recipientsPayload.length > 0) {
+      const recipients = recipientsPayload.map(r => String(r.email || r.recipient || r).trim()).filter(r => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r));
+      const uniqueRecipients = [...new Set(recipients)];
+      if (uniqueRecipients.length > 0) {
+        if (req.body.idempotencyKey) {
+          const existing = await SendingJob.findOne({ userId, channel: 'email', idempotencyKey: req.body.idempotencyKey });
+          if (existing) return res.json({ success: true, queued: true, jobId: existing._id, status: existing.status });
+        }
+        const attachments = (req.files || []).map(file => ({
+          filename: file.originalname,
+          path: file.path,
+          contentType: file.mimetype,
+        }));
+        const job = await SendingJob.create({
+          userId,
+          channel: 'email',
+          status: 'Queued',
+          idempotencyKey: req.body.idempotencyKey || null,
+          payload: {
+            subject: req.body.subject || '',
+            body: req.body.body || '',
+            bodyPlainText: req.body.bodyPlainText || '',
+            replyTo: req.body.replyTo || null,
+            fromName: req.body.fromName || null,
+            fromEmail: req.body.fromEmail || null,
+            attachments,
+          },
+          recipients: uniqueRecipients.map(recipient => ({ recipient, status: 'Queued' })),
+        });
+        await startSendingJob(job._id);
+        return res.status(202).json({ success: true, queued: true, jobId: job._id, status: job.status, total: uniqueRecipients.length });
+      }
+    }
     const { subject, body, bodyPlainText, recipients, replyTo, fromName, fromEmail, timezone = 'UTC' } = req.body;
     const files = req.files || [];
 

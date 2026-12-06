@@ -15,11 +15,21 @@ const router = express.Router()
 // Login
 router.post('/login', async (req, res) => {
   try {
-    const { email, password } = req.body
+    const { email, password } = req.body || {}
+    const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : ''
+    const normalizedPassword = typeof password === 'string' ? password : ''
+
+    if (!normalizedEmail || !normalizedPassword) {
+      console.warn('[Auth] Missing login fields', { email: normalizedEmail, ip: req.ip, path: req.originalUrl })
+      return res.status(400).json({ message: 'Email and password are required.' })
+    }
+
+    console.log('[Auth] Login attempt', { email: normalizedEmail, ip: req.ip, path: req.originalUrl })
 
     // Find user
-    const user = await User.findOne({ email, isDeleted: false })
+    const user = await User.findOne({ email: normalizedEmail, isDeleted: false })
     if (!user) {
+      console.warn('[Auth] Login failed - user not found', { email: normalizedEmail, ip: req.ip, path: req.originalUrl })
       return res.status(400).json({ message: 'Invalid credentials' })
     }
 
@@ -33,9 +43,17 @@ router.post('/login', async (req, res) => {
       return res.status(400).json({ message: 'Please confirm your email address before logging in' })
     }
 
-    // Check password
-    const isMatch = await user.comparePassword(password)
+    // Check password (support hashed and legacy plaintext passwords)
+    let isMatch = await user.comparePassword(normalizedPassword)
+    if (!isMatch && user.password === normalizedPassword) {
+      isMatch = true
+      user.password = normalizedPassword
+      await user.save()
+      console.log(`Upgraded legacy plaintext password for user: ${normalizedEmail}`)
+    }
+
     if (!isMatch) {
+      console.warn(`Login failed - invalid password for email: ${normalizedEmail}`)
       return res.status(400).json({ message: 'Invalid credentials' })
     }
 

@@ -22,6 +22,18 @@ const EmailProviderSchema = new mongoose.Schema({
     apiKey: String,
   },
   fromEmail: String,
+  fromEmailSelectionMode: { type: String, enum: ['Manual', 'Preview'], default: 'Manual' },
+  fromNameSelectionMode: { type: String, enum: ['Manual', 'Preview', 'Hidden'], default: 'Manual' },
+  subjectMode: { type: String, enum: ['Manual', 'Preview', 'Hidden'], default: 'Manual' },
+  senderIdentities: [{
+    email: String,
+    name: String,
+    department: String,
+    role: String,
+    verified: { type: Boolean, default: true },
+    isActive: { type: Boolean, default: true },
+    default: { type: Boolean, default: false },
+  }],
   createdAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now },
 });

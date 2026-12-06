@@ -14,8 +14,11 @@ const EmailLogSchema = new mongoose.Schema({
   fromName: String,
   provider: String,
   smtpUsed: String,
-  status: { type: String, enum: ['Success', 'Failed'], default: 'Success' },
+  fromEmail: String,
+  senderSelectionMethod: { type: String, enum: ['Manual', 'Preview', 'Fallback'], default: 'Manual' },
+  status: { type: String, enum: ['Pending','Queued','Processing','Accepted','Success','Failed','Deferred','Cancelled','Unknown'], default: 'Success' },
   error: String,
+  subjectGenerationMethod: { type: String, enum: ['Manual', 'Preview'], default: 'Manual' },
   sentAt: { type: Date, default: Date.now },
 });
 

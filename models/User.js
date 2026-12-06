@@ -189,6 +189,25 @@ const userSchema = new mongoose.Schema({
       default: 'approved'
     }
   }],
+  // Independent user self-service sending IP. This is separate from
+  // authorizedIps entries managed by the Global Admin workflow.
+  selfManagedIp: {
+    type: String,
+    default: null,
+  },
+  selfManagedIpRegisteredAt: {
+    type: Date,
+    default: null,
+  },
+  selfManagedIpUpdatedAt: {
+    type: Date,
+    default: null,
+  },
+  selfManagedIpHistory: [{
+    oldIp: { type: String, default: null },
+    newIp: { type: String, required: true },
+    changedAt: { type: Date, default: Date.now },
+  }],
   // Track IP changes for audit trail and admin review
   ipHistory: [{
     oldIp: {
