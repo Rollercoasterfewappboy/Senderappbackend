@@ -49,15 +49,6 @@ const isPrivateIP = (ip) => {
 const parseProxyIps = (req) => {
   const forwardedIps = []
 
-  // Priority 0: x-user-public-ip (custom header for frontend to send detected public IP)
-  if (req.headers['x-user-public-ip']) {
-    const customIp = String(req.headers['x-user-public-ip']).trim()
-    if (customIp && !isPrivateIP(customIp)) {
-      forwardedIps.push(customIp)
-      console.log('[IP Parse] Using x-user-public-ip header:', customIp)
-    }
-  }
-
   // Priority 1: x-forwarded-for (most reliable from proxies)
   if (req.headers['x-forwarded-for']) {
     // x-forwarded-for may have a comma list of IPs, get each one

@@ -49,6 +49,28 @@ const placeholderService = {
   },
 
   /**
+   * Build fast lookup map for placeholders (case-insensitive)
+   */
+  getPlaceholderMap() {
+    if (this._placeholderMap) return this._placeholderMap;
+    this._placeholderMap = {};
+    Object.entries(this.PLACEHOLDERS).forEach(([categoryKey, category]) => {
+      Object.entries(category).forEach(([placeholder, info]) => {
+        this._placeholderMap[placeholder.toLowerCase()] = { placeholder, sourceCategory: categoryKey, ...info };
+      });
+    });
+    return this._placeholderMap;
+  },
+
+  /**
+   * Normalize placeholder string for case-insensitive matching
+   */
+  normalizePlaceholderKey(placeholder) {
+    if (!placeholder || typeof placeholder !== 'string') return placeholder;
+    return placeholder.replace(/\|.*\]/, ']').trim().toLowerCase();
+  },
+
+  /**
    * Extract all placeholders from text (both [Placeholder] and [Placeholder|Fallback])
    */
   extractPlaceholders(text) {
@@ -71,21 +93,16 @@ const placeholderService = {
    * Check if a placeholder is valid
    */
   isValidPlaceholder(placeholder) {
-    const cleanPlaceholder = placeholder.replace(/\|.*\]/, ']'); // Remove fallback for check
-    return Object.prototype.hasOwnProperty.call(this.PLACEHOLDERS.recipient, cleanPlaceholder) ||
-           Object.prototype.hasOwnProperty.call(this.PLACEHOLDERS.system, cleanPlaceholder) ||
-           Object.prototype.hasOwnProperty.call(this.PLACEHOLDERS.email_parsing, cleanPlaceholder);
+    const cleanKey = this.normalizePlaceholderKey(placeholder);
+    return Boolean(this.getPlaceholderMap()[cleanKey]);
   },
 
   /**
    * Get info/metadata about a placeholder
    */
   getPlaceholderInfo(placeholder) {
-    const cleanPlaceholder = placeholder.replace(/\|.*\]/, ']');
-    return this.PLACEHOLDERS.recipient[cleanPlaceholder] ||
-           this.PLACEHOLDERS.system[cleanPlaceholder] ||
-           this.PLACEHOLDERS.email_parsing[cleanPlaceholder] ||
-           null;
+    const cleanKey = this.normalizePlaceholderKey(placeholder);
+    return this.getPlaceholderMap()[cleanKey] || null;
   },
 
   /**
@@ -200,23 +217,22 @@ const placeholderService = {
     const placeholders = this.extractPlaceholders(template);
     
     for (const ph of placeholders) {
-      const placeholderKey = ph.placeholder;
+      const placeholderInfo = this.getPlaceholderInfo(ph.placeholder);
       let value = null;
 
       // Try to resolve in order: recipient field, system field, email parsing
-      if (this.PLACEHOLDERS.recipient[placeholderKey]) {
-        value = this.resolveRecipientField(
-          this.PLACEHOLDERS.recipient[placeholderKey].field,
-          recipient
-        );
-      } else if (this.PLACEHOLDERS.system[placeholderKey]) {
-        value = this.resolveSystemField(placeholderKey, timezone);
-      } else if (this.PLACEHOLDERS.email_parsing[placeholderKey]) {
-        value = this.resolveEmailParsingField(placeholderKey, recipient.email);
+      if (placeholderInfo) {
+        if (placeholderInfo.sourceCategory === 'recipient') {
+          value = this.resolveRecipientField(placeholderInfo.field, recipient);
+        } else if (placeholderInfo.sourceCategory === 'system') {
+          value = this.resolveSystemField(placeholderInfo.placeholder, timezone);
+        } else if (placeholderInfo.sourceCategory === 'email_parsing') {
+          value = this.resolveEmailParsingField(placeholderInfo.placeholder, recipient.email);
+        }
       }
 
       // Use fallback if value not found
-      if (!value && ph.fallback) {
+      if ((value === null || value === undefined || value === '') && ph.fallback) {
         value = ph.fallback;
       }
 

@@ -7,7 +7,7 @@ const SmsLogSchema = new mongoose.Schema({
   message: { type: String, required: true },
   provider: { type: String },
   providerMessageId: { type: String },
-  status: { type: String, enum: ['Pending','Sent','Failed'], default: 'Pending' },
+  status: { type: String, enum: ['Pending','Queued','Processing','Submitted','Accepted','Delivered','Sent','Failed','Deferred','Cancelled','Unknown'], default: 'Pending' },
   error: { type: String },
   attempts: { type: Number, default: 0 },
   meta: { type: mongoose.Schema.Types.Mixed },

@@ -270,8 +270,9 @@ function validateHtmlIntegrity(htmlContent) {
   return true;
 }
 
-async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, bodyPlainText, ctaText, ctaLink, replyTo, fromName, fromEmail, attachments }) {
+async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, bodyPlainText, ctaText, ctaLink, replyTo, fromName, fromEmail, attachments, operationController }) {
   try {
+    operationController?.throwIfCancelled?.();
     console.log('\n\n⚠️⚠️⚠️ [emailSenders] sendEmailWithProvider() CALLED ⚠️⚠️⚠️');
     console.log('[emailSenders] Subject:', subject);
     console.log('[emailSenders] Recipients - To:', to, 'BCC:', bcc);
@@ -604,6 +605,7 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
           console.log(`[SMTP] Sending multipart/alternative email (HTML + Plain Text)`);
 
           // Rate-limited send - ensure we don't exceed 2 requests per second
+          operationController?.throwIfCancelled?.();
           const sendResult = await rateLimiter.enqueue(() => transporter.sendMail(mailOptions));
           console.log(`[SMTP] Email sent successfully - Result:`, sendResult);
           usedConfig = smtp;
@@ -795,6 +797,7 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
           'Authorization': `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
         },
+        signal: operationController?.getSignal?.(),
       }));
       
       console.log(`[Resend] Response status: ${res.status}, data:`, res.data);

@@ -8,7 +8,7 @@
 const http = require('http');
 
 const CONFIG = {
-  BASE_URL: 'https://senderappbackend.onrender.com',
+  BASE_URL: 'http://localhost:5000',
   TEST_TOKEN: 'YOUR_TEST_JWT_TOKEN_HERE',  // Replace with actual token
 };
 
@@ -98,7 +98,7 @@ Expected Behavior:
    npm run dev
 
 3. Send request with X-Forwarded-For header:
-   curl -X POST https://senderappbackend.onrender.com/api/email/send \\
+   curl -X POST http://localhost:5000/api/email/send \\
      -H "Authorization: Bearer YOUR_TOKEN" \\
      -H "X-Forwarded-For: 203.0.113.45" \\
      -H "Content-Type: application/json" \\
@@ -131,7 +131,7 @@ Expected Behavior:
   log(`1. Ensure user has 203.0.113.45 authorized via admin panel
 
 2. Send request from different IP:
-   curl -X POST https://senderappbackend.onrender.com/api/email/send \\
+   curl -X POST http://localhost:5000/api/email/send \\
      -H "Authorization: Bearer YOUR_TOKEN" \\
      -H "X-Forwarded-For: 198.51.100.89" \\
      -H "Content-Type: application/json" \\
@@ -166,7 +166,7 @@ Expected Behavior:
   log(`1. Create a user without any authorized IPs (or remove all IPs)
 
 2. Send any request:
-   curl -X POST https://senderappbackend.onrender.com/api/email/send \\
+   curl -X POST http://localhost:5000/api/email/send \\
      -H "Authorization: Bearer YOUR_TOKEN" \\
      -H "Content-Type: application/json" \\
      -d '{"to": "test@example.com", ...}'
@@ -207,7 +207,7 @@ Expected Behavior:
    npm run dev
 
 3. Send request from localhost (no x-forwarded-for header):
-   curl -X POST https://senderappbackend.onrender.com/api/email/send \\
+   curl -X POST http://localhost:5000/api/email/send \\
      -H "Authorization: Bearer YOUR_TOKEN" \\
      -H "Content-Type: application/json" \\
      -d '{"to": "test@example.com", ...}'

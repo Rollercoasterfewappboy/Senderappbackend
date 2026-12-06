@@ -8,6 +8,7 @@ const GlobalAdmin = require('../models/GlobalAdmin.js')
 const Note = require('../models/Note.js')
 const EmailLog = require('../models/EmailLog.js')
 const SmsLog = require('../models/SmsLog.js')
+const { getUploadsDirectory } = require('../utils/storagePaths.js')
 const { authenticateToken, requireGlobalAdmin, getHeaderIP } = require('../middleware/auth.js')
 
 const router = express.Router()
@@ -488,8 +489,9 @@ router.delete('/users/:id', authenticateToken, requireGlobalAdmin, async (req, r
 
     // Remove any uploaded files for the user (uploads/users/<userId> and uploads/<userId>)
     try {
-      const uploadsDir1 = path.join(process.cwd(), 'uploads', 'users', String(userId))
-      const uploadsDir2 = path.join(process.cwd(), 'uploads', String(userId))
+      const uploadsRoot = getUploadsDirectory()
+      const uploadsDir1 = path.join(uploadsRoot, 'users', String(userId))
+      const uploadsDir2 = path.join(uploadsRoot, String(userId))
       if (fs.existsSync(uploadsDir1)) {
         await fs.promises.rm(uploadsDir1, { recursive: true, force: true })
       }
@@ -507,6 +509,24 @@ router.delete('/users/:id', authenticateToken, requireGlobalAdmin, async (req, r
   } catch (err) {
     console.error('permanent delete user error:', err)
     return res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+// GET /profile - global admin profile
+router.get('/profile', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    return res.json({
+      success: true,
+      admin: {
+        id: req.globalAdmin._id || null,
+        email: req.globalAdmin.email,
+        isOriginal: req.globalAdmin.isOriginal,
+        appPremiumMode: req.globalAdmin.appPremiumMode || false
+      }
+    })
+  } catch (err) {
+    console.error('Global admin profile error:', err)
+    return res.status(500).json({ success: false, message: 'Unable to fetch profile' })
   }
 })
 

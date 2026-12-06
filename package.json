@@ -7,7 +7,29 @@
   "scripts": {
     "start": "node server.cjs",
     "dev": "nodemon server.cjs",
-    "test": "vitest"
+    "test": "vitest",
+    "build": "pkg --config package.json server.cjs --public-packages \"*\" --public --no-bytecode"
+  },
+  "pkg": {
+    "assets": [
+      ".env",
+      "views/**/*",
+      "public/**/*"
+    ],
+    "targets": [
+      "node18-win-x64"
+    ],
+    "outputPath": "dist",
+    "no-bytecode": [
+      "node_modules/strnum/**"
+    ],
+    "ignore": [
+      "node_modules/puppeteer/.local-chromium/**",
+      "node_modules/puppeteer/**",
+      "node_modules/puppeteer/.*",
+      "node_modules/puppeteer-core/.local-chromium/**",
+      "node_modules/puppeteer-core/**/.local-chromium/**"
+    ]
   },
   "dependencies": {
     "axios": "^1.10.0",
@@ -19,7 +41,6 @@
     "express": "^4.18.2",
     "express-rate-limit": "^7.1.5",
     "helmet": "^7.1.0",
-    "html-pdf-node": "^1.0.8",
     "html-to-text": "^9.0.5",
     "jsonwebtoken": "^9.0.2",
     "luxon": "^3.5.0",
@@ -27,6 +48,7 @@
     "multer": "^1.4.5-lts.1",
     "multer-storage-cloudinary": "^4.0.0",
     "nodemailer": "^6.9.7",
+    "pkg": "^5.8.1",
     "puppeteer-core": "^21.11.0",
     "resend": "^6.3.0",
     "sanitize-html": "^2.17.1",
@@ -37,6 +59,6 @@
     "mongodb-memory-server": "^8.12.2",
     "nodemon": "^3.0.1",
     "supertest": "^6.3.3",
-    "vitest": "^1.0.0"
+    "vitest": "^2.1.9"
   }
 }
