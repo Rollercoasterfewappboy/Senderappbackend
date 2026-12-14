@@ -17,7 +17,7 @@ async function waitForStatus(jobId, status) {
     if (job?.status === status) return job;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  throw new Error(`Verification job did not reach ${status}`);
+  throw new Error(`Verifications job did not reach ${status}`);
 }
 
 beforeAll(async () => {
