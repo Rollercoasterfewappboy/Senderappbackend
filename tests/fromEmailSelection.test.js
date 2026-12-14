@@ -14,7 +14,7 @@ describe('from email selection', () => {
     expect(getSubjectModeFromString('Hidden')).toBe('Hidden');
     expect(getSubjectModeFromString('hidden auto-generate')).toBe('Hidden');
   });
-// hi
+
   it('selects a body-derived phrase from the shared content analysis pipeline', () => {
     const analysis = analyzeEmailContent({
       body: '<html><body><h1>Quarterly Report Ready</h1><p>Your quarterly report is now available for review.</p></body></html>',

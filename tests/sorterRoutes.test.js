@@ -1,0 +1,168 @@
+import { createRequire } from 'node:module';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import mongoose from 'mongoose';
+import jwt from 'jsonwebtoken';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+
+const require = createRequire(import.meta.url);
+const express = require('express');
+const supertest = require('supertest');
+const User = require('../models/User.js');
+const SorterLicense = require('../models/SorterLicense.js');
+const SorterJob = require('../models/SorterJob.js');
+const SorterResult = require('../models/SorterResult.js');
+const SorterCache = require('../models/SorterCache.js');
+const { PRODUCT_ID } = require('../services/sorterLicensing.js');
+const sorterRoutes = require('../routes/sorter.js');
+
+let mongoServer;
+let request;
+let user;
+let otherUser;
+let userToken;
+let otherUserToken;
+let adminToken;
+
+function tokenForUser(userId) {
+  return jwt.sign({ userId: String(userId) }, process.env.JWT_SECRET);
+}
+
+function auth(token) {
+  return { Authorization: `Bearer ${token}` };
+}
+
+async function createActiveLicense(assignedUser = null) {
+  const { generateLicenseKey, hashLicenseKey, maskLicenseKey } = require('../services/sorterLicensing.js');
+  const key = generateLicenseKey();
+  await SorterLicense.create({
+    product: PRODUCT_ID,
+    keyHash: hashLicenseKey(key),
+    keyId: new mongoose.Types.ObjectId().toString(),
+    maskedKey: maskLicenseKey(key),
+    status: 'Active',
+    assignedTo: assignedUser,
+    createdBy: 'test-admin',
+  });
+  return key;
+}
+
+beforeAll(async () => {
+  process.env.JWT_SECRET = 'sorter-route-test-secret';
+  process.env.GLOBAL_ADMIN_EMAIL = 'admin@example.test';
+  mongoServer = await MongoMemoryServer.create();
+  await mongoose.connect(mongoServer.getUri());
+  const app = express();
+  app.use(express.json());
+  app.use('/sorter', sorterRoutes);
+  request = supertest(app);
+});
+
+beforeEach(async () => {
+  await Promise.all([
+    SorterLicense.deleteMany({}),
+    SorterJob.deleteMany({}),
+    SorterResult.deleteMany({}),
+    SorterCache.deleteMany({}),
+    User.deleteMany({}),
+  ]);
+  user = await User.create({ firstName: 'Test', lastName: 'User', email: 'user@example.test', password: 'pass123456' });
+  otherUser = await User.create({ firstName: 'Other', lastName: 'User', email: 'other@example.test', password: 'pass123456' });
+  userToken = tokenForUser(user._id);
+  otherUserToken = tokenForUser(otherUser._id);
+  adminToken = jwt.sign({
+    adminId: 'env-admin',
+    email: process.env.GLOBAL_ADMIN_EMAIL,
+    type: 'global-admin',
+    isOriginal: true,
+  }, process.env.JWT_SECRET);
+});
+
+afterAll(async () => {
+  await mongoose.disconnect();
+  await mongoServer?.stop();
+});
+
+describe('Email Sorter licensing and task APIs', () => {
+  it('redeems a key atomically once and disables the entitlement when Global Admin disables it', async () => {
+    const key = await createActiveLicense(user._id);
+    const [first, second] = await Promise.all([
+      request.post('/sorter/license/redeem').set(auth(userToken)).send({ key }),
+      request.post('/sorter/license/redeem').set(auth(otherUserToken)).send({ key }),
+    ]);
+
+    expect([first.status, second.status].sort()).toEqual([200, 400]);
+    const license = await SorterLicense.findOne({ product: PRODUCT_ID });
+    expect(license.status).toBe('Redeemed');
+    expect(license.entitlementActive).toBe(true);
+
+    const adminApp = express();
+    adminApp.use(express.json());
+    adminApp.use('/global-admin', require('../routes/globalAdmin.js'));
+    const adminRequest = supertest(adminApp);
+    const disabled = await adminRequest.put(`/global-admin/sorter-licenses/${license._id}/disable`).set(auth(adminToken));
+    expect(disabled.status).toBe(200);
+    expect(disabled.body.license).toMatchObject({ status: 'Disabled', entitlementActive: false });
+
+    const status = await request.get('/sorter/license').set(auth(userToken));
+    expect(status.body.active).toBe(false);
+    const jobs = await request.get('/sorter/jobs').set(auth(userToken));
+    expect(jobs.status).toBe(403);
+  });
+
+  it('requires an active sorter entitlement and isolates sorting jobs and results by owner', async () => {
+    const noLicense = await request.post('/sorter/jobs').set(auth(userToken)).send({ filename: 'contacts.csv' });
+    expect(noLicense.status).toBe(403);
+
+    const key = await createActiveLicense(user._id);
+    const redeemed = await request.post('/sorter/license/redeem').set(auth(userToken)).send({ key });
+    expect(redeemed.status).toBe(200);
+    const otherKey = await createActiveLicense(otherUser._id);
+    const otherRedeemed = await request.post('/sorter/license/redeem').set(auth(otherUserToken)).send({ key: otherKey });
+    expect(otherRedeemed.status).toBe(200);
+
+    const created = await request.post('/sorter/jobs').set(auth(userToken)).send({ filename: '..\\contacts.csv' });
+    expect(created.status).toBe(201);
+    expect(created.body.job.filename).toBe('..contacts.csv');
+    const jobId = created.body.job._id;
+
+    const added = await request.post(`/sorter/jobs/${jobId}/records`).set(auth(userToken)).send({
+      records: [
+        { email: ' Alice@Example.COM ', source: 'contacts.csv' },
+        { email: 'alice@example.com', source: 'contacts.csv' },
+        { email: 'not-an-email', source: 'contacts.csv' },
+        { email: 'broken value', source: 'contacts.csv' },
+        { email: ' ALICE @ example.com ', source: 'contacts.csv' },
+      ],
+    });
+    expect(added.status).toBe(200);
+    expect(added.body).toMatchObject({
+      accepted: 3,
+      duplicates: 2,
+      imported: 5,
+      duplicatesRemoved: 2,
+      total: 3,
+    });
+    const repeated = await request.post(`/sorter/jobs/${jobId}/records`).set(auth(userToken)).send({
+      records: [
+        { email: 'ALICE@example.com', source: 'second-file.csv' },
+        { email: ' NOT-AN-EMAIL ', source: 'second-file.csv' },
+      ],
+    });
+    expect(repeated.body).toMatchObject({
+      accepted: 0,
+      duplicates: 2,
+      imported: 7,
+      duplicatesRemoved: 4,
+      total: 3,
+    });
+
+    const foreign = await request.get(`/sorter/jobs/${jobId}`).set(auth(otherUserToken));
+    expect(foreign.status).toBe(404);
+    const results = await request.get(`/sorter/jobs/${jobId}/results`).set(auth(userToken));
+    expect(results.status).toBe(200);
+    expect(results.body.results.map((item) => item.originalEmail)).toEqual(['Alice@Example.COM', 'not-an-email', 'broken value']);
+    const exported = await request.get(`/sorter/jobs/${jobId}/export?format=csv`).set(auth(userToken));
+    expect(exported.status).toBe(200);
+    expect(exported.text.trim().split('\r\n')).toHaveLength(4);
+  });
+});

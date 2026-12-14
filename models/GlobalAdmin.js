@@ -6,7 +6,7 @@ const globalAdminSchema = new mongoose.Schema({
     type: String,
     required: true,
     unique: true,
-    default: process.env.GLOBAL_ADMIN_EMAIL || 'admin@marketbook.com'
+    default: process.env.GLOBAL_ADMIN_EMAIL
   },
   password: {
     type: String,
@@ -14,7 +14,7 @@ const globalAdminSchema = new mongoose.Schema({
   },
   resetCode: {
     type: String,
-    default: process.env.GLOBAL_ADMIN_RESET_CODE || '3237'
+    default: process.env.GLOBAL_ADMIN_RESET_CODE
   },
   lastLogin: {
     type: Date,

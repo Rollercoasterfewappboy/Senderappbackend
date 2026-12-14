@@ -1,0 +1,140 @@
+const EmailVerificationJob = require('../models/EmailVerificationJob.js');
+const EmailVerificationResult = require('../models/EmailVerificationResult.js');
+const { classifyEmailAddress, lookupDomainMxWithRetry } = require('./emailVerifier.js');
+
+const activeJobs = new Set();
+const BATCH_SIZE = 25;
+const COUNTER_BY_STATUS = {
+  Valid: 'valid',
+  Invalid: 'invalid',
+  'Catch-All': 'catchAll',
+  Risky: 'risky',
+  Unknown: 'unknown',
+};
+
+function pause(ms) {
+  return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
+}
+
+async function reconcileVerificationProgress(job) {
+  const grouped = await EmailVerificationResult.aggregate([
+    { $match: { jobId: job._id } },
+    { $group: { _id: '$status', count: { $sum: 1 } } },
+  ]);
+  const progress = { processed: 0, valid: 0, invalid: 0, catchAll: 0, risky: 0, unknown: 0 };
+  for (const { _id: status, count } of grouped) {
+    if (status === 'Pending') continue;
+    progress.processed += count;
+    if (COUNTER_BY_STATUS[status]) progress[COUNTER_BY_STATUS[status]] += count;
+  }
+  await EmailVerificationJob.updateOne(
+    { _id: job._id, status: 'Processing' },
+    { $set: progress },
+  );
+}
+
+async function lookupBatchDomains(job, records, domainMemo) {
+  const domains = [...new Set(records.map((record) => record.domain).filter((domain) => domain && !domainMemo.has(domain)))];
+  let nextIndex = 0;
+  const workerCount = Math.min(job.concurrency, domains.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < domains.length) {
+      const domain = domains[nextIndex];
+      nextIndex += 1;
+      await pause(job.delayMs);
+      domainMemo.set(domain, await lookupDomainMxWithRetry(domain));
+    }
+  });
+  await Promise.all(workers);
+}
+
+async function runEmailVerificationJob(jobId) {
+  const jobKey = String(jobId);
+  if (activeJobs.has(jobKey)) return;
+  activeJobs.add(jobKey);
+  const domainMemo = new Map();
+  try {
+    const initialJob = await EmailVerificationJob.findById(jobId);
+    if (initialJob?.status === 'Processing') await reconcileVerificationProgress(initialJob);
+
+    while (true) {
+      const job = await EmailVerificationJob.findById(jobId);
+      if (!job) return;
+      if (job.status === 'Cancellation Requested') {
+        await EmailVerificationJob.updateOne({ _id: jobId, status: 'Cancellation Requested' }, { $set: { status: 'Cancelled' } });
+        return;
+      }
+      if (job.status === 'Pause Requested') {
+        await EmailVerificationJob.updateOne({ _id: jobId, status: 'Pause Requested' }, { $set: { status: 'Paused' } });
+        return;
+      }
+      if (job.status !== 'Processing') return;
+
+      const records = await EmailVerificationResult.find({ jobId, status: 'Pending' })
+        .sort({ _id: 1 })
+        .limit(BATCH_SIZE)
+        .lean();
+      if (!records.length) {
+        await EmailVerificationJob.updateOne(
+          { _id: jobId, status: 'Processing' },
+          { $set: { status: job.processed >= job.total ? 'Completed' : 'Failed' } },
+        );
+        return;
+      }
+
+      await lookupBatchDomains(job, records, domainMemo);
+      const operations = records.map((record) => {
+        const verification = classifyEmailAddress(
+          record.originalEmail,
+          record.domain ? domainMemo.get(record.domain) : null,
+        );
+        return {
+          updateOne: {
+            filter: { _id: record._id, status: 'Pending' },
+            update: { $set: verification },
+          },
+        };
+      });
+      await EmailVerificationResult.bulkWrite(operations, { ordered: false });
+
+      const updatedRecords = await EmailVerificationResult.find({ _id: { $in: records.map((record) => record._id) } }).lean();
+      const delta = { processed: 0, valid: 0, invalid: 0, catchAll: 0, risky: 0, unknown: 0 };
+      for (const result of updatedRecords) {
+        if (result.status === 'Pending') continue;
+        delta.processed += 1;
+        if (COUNTER_BY_STATUS[result.status]) delta[COUNTER_BY_STATUS[result.status]] += 1;
+      }
+      await EmailVerificationJob.updateOne(
+        { _id: jobId, status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
+        { $inc: delta },
+      );
+    }
+  } catch (error) {
+    console.error('[Advanced Email Verifier] Job processing failed:', error);
+    await EmailVerificationJob.updateOne(
+      { _id: jobId, status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
+      { $set: { status: 'Failed', error: 'Verification job failed. Saved results are available; resume to retry pending records.' } },
+    );
+  } finally {
+    activeJobs.delete(jobKey);
+  }
+}
+
+function startEmailVerificationJob(jobId) {
+  setImmediate(() => runEmailVerificationJob(jobId));
+}
+
+async function recoverEmailVerificationJobs() {
+  const result = await EmailVerificationJob.updateMany(
+    { status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
+    { $set: { status: 'Paused', error: 'Interrupted by application restart; resume to continue.' } },
+  );
+  return result.modifiedCount || 0;
+}
+
+module.exports = {
+  recoverEmailVerificationJobs,
+  reconcileVerificationProgress,
+  runEmailVerificationJob,
+  startEmailVerificationJob,
+};

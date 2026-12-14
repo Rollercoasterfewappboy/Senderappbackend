@@ -1,50 +1,31 @@
-require('dotenv').config();
-
 const path = require('path');
+const dotenv = require('dotenv');
+dotenv.config({ path: path.join(__dirname, '.env') });
+
 const fs = require('fs');
 const { getUploadsDirectory } = require('./utils/storagePaths.js');
 const emailRoutes = require('./routes/email.js');
 
-
 const BACKEND_ROOT = __dirname;
 const UPLOADS_DIR = getUploadsDirectory();
 
-const CONFIG = {
-    FRONTEND_URL: process.env.FRONTEND_URL || 'http://127.0.0.1:5500',
-
-    GLOBAL_ADMIN_EMAIL: process.env.GLOBAL_ADMIN_EMAIL,
-    GLOBAL_ADMIN_PASSWORD: process.env.GLOBAL_ADMIN_PASSWORD,
-    GLOBAL_ADMIN_RESET_CODE: process.env.GLOBAL_ADMIN_RESET_CODE,
-
-    JWT_SECRET: process.env.JWT_SECRET,
-
-    MONGODB_URI: process.env.MONGODB_URI,
-
-    NODE_ENV: process.env.NODE_ENV || 'development',
-
-    PORT: process.env.PORT || '5000',
-
-    RESEND_API_KEY: process.env.RESEND_API_KEY,
-
-    EMAIL_FROM: process.env.EMAIL_FROM,
-
-    CLOUDINARY_CLOUD_NAME: process.env.CLOUDINARY_CLOUD_NAME,
-    CLOUDINARY_API_KEY: process.env.CLOUDINARY_API_KEY,
-    CLOUDINARY_API_SECRET: process.env.CLOUDINARY_API_SECRET
-};
-
-// populate process.env for backward compatibility and local fallback
-for (const [key, value] of Object.entries(CONFIG)) {
-  if (typeof process.env[key] === 'undefined' || process.env[key] === null || process.env[key] === '') {
-    process.env[key] = value;
-  }
+const requiredEnvironmentVariables = [
+  'MONGODB_URI',
+  'JWT_SECRET',
+  'GLOBAL_ADMIN_EMAIL',
+  'GLOBAL_ADMIN_PASSWORD',
+];
+const missingEnvironmentVariables = requiredEnvironmentVariables.filter(
+  (key) => !process.env[key]?.trim()
+);
+if (missingEnvironmentVariables.length > 0) {
+  throw new Error(`Missing required environment variables: ${missingEnvironmentVariables.join(', ')}`);
 }
 
 const express = require('express');
 const cors = require('cors');
 const mongoose = require('mongoose');
 const { createServer } = require('http');
-const net = require('net');
 const { Server } = require('socket.io');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
@@ -55,11 +36,19 @@ const authRoutes = require('./routes/auth.js');
 // removed route modules for items, notifications, tickets, advertisements, escrow
 const userRoutes = require('./routes/users.js');
 const globalAdminRoutes = require('./routes/globalAdmin.js');
+const globalLicenseRoutes = require('./routes/globalLicense.js');
 // globalAdminEscrow route removed along with escrow ticket model
 const notesRoutes = require('./routes/notes.js')
 const smsRoutes = require('./routes/sms.js');
 const compositionRoutes = require('./routes/composition.js');
-const { recoverQueuedJobs } = require('./services/sendingJobs.js');
+const sorterRoutes = require('./routes/sorter.js');
+const emailVerifierRoutes = require('./routes/emailVerifier.js');
+const senderLicenseRoutes = require('./routes/senderLicense.js');
+const { recoverQueuedJobs, setSendingJobIo } = require('./services/sendingJobs.js');
+const { recoverSorterJobs } = require('./services/sorterJobs.js');
+const { recoverEmailVerificationJobs } = require('./services/emailVerificationJobs.js');
+const { closeSmtpTransports } = require('./utils/emailSenders.js');
+const { isAllowedSocketOrigin } = require('./utils/socketOriginPolicy.js');
 
 // Import middleware
 const { authenticateToken } = require('./middleware/auth.js');
@@ -67,64 +56,59 @@ const { authenticateToken } = require('./middleware/auth.js');
 const app = express();
 const server = createServer(app);
 
-// Allowed origins logic
-// If FRONTEND_URL env var is set, prefer it (explicit allow).
-// Otherwise accept any origin that is either file://, localhost (any port), 127.0.0.1 (any port),
-// any RFC1918 local network address (10.x.x.x, 172.16.x.x - 172.31.x.x, 192.168.x.x) on any port,
-// or any other origin (to support custom domains and production) when running in non-strict mode.
-const explicitFrontendUrl = process.env.FRONTEND_URL || '';
-
-const isLocalNetworkAddress = (hostname) => {
-  if (!hostname) return false;
-  // IPv4 local ranges
-  if (hostname.startsWith('10.')) return true;
-  if (hostname.startsWith('192.168.')) return true;
-  // 172.16.0.0 - 172.31.255.255
-  if (/^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(hostname)) return true;
-  return false;
-};
-
-const isAllowedOrigin = (origin) => {
-  // No origin (e.g., same-origin script or CURL) — allow
-  if (!origin) return true;
-
-  // Allow file protocol (packaged Electron)
-  if (origin === 'null' || origin.startsWith('file://')) return true;
-
+const allowedOrigins = new Set();
+const addAllowedOrigin = (value) => {
+  if (!value || value === 'null') return;
   try {
-    const u = new URL(origin);
-    const hostname = u.hostname;
-
-    // Explicit FRONTEND_URL takes precedence
-    if (explicitFrontendUrl && origin === explicitFrontendUrl) return true;
-
-    // Allow localhost and 127.0.0.1 with any port
-    if (hostname === 'localhost' || hostname === '127.0.0.1') return true;
-
-    // Allow RFC1918 private network addresses
-    if (isLocalNetworkAddress(hostname)) return true;
-
-    // In production we accept other origins too (for custom domains)
-    return true;
-  } catch (e) {
-    // If parsing fails, be conservative and allow (so packaged apps still work)
-    return true;
+    const parsed = new URL(value);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      allowedOrigins.add(parsed.origin);
+    }
+  } catch (error) {
+    console.warn('[CORS] Ignoring invalid configured frontend origin');
   }
 };
 
+String(process.env.FRONTEND_URL || '').split(',').forEach(addAllowedOrigin);
+String(process.env.CLIENT_URL || '').split(',').forEach(addAllowedOrigin);
+[
+  'https://inboxguaranteed.xyz',
+  'https://www.inboxguaranteed.xyz',
+].forEach(addAllowedOrigin);
+
+const developmentPorts = new Set(['5173', '5174', '5175', '4173', '5500']);
+if (process.env.VITE_PORT) developmentPorts.add(String(process.env.VITE_PORT));
+if (process.env.NODE_ENV === 'development' && process.env.RENDER !== 'true') {
+  for (const port of developmentPorts) {
+    allowedOrigins.add(`http://127.0.0.1:${port}`);
+    allowedOrigins.add(`http://localhost:${port}`);
+  }
+}
+
+const isAllowedOrigin = (origin) => isAllowedSocketOrigin(origin, allowedOrigins);
+
+const corsMethods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
+const corsOptions = {
+  origin: (origin, callback) => {
+    if (isAllowedOrigin(origin)) return callback(null, true);
+    return callback(new Error('CORS origin not allowed'));
+  },
+  methods: corsMethods,
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-User-Public-IP'],
+  credentials: true,
+  optionsSuccessStatus: 200,
+};
+
 const io = new Server(server, {
-  cors: {
-    origin: (origin, callback) => {
-      if (isAllowedOrigin(origin)) return callback(null, true);
-      return callback(new Error('CORS origin not allowed'));
-    },
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    credentials: true,
+  cors: corsOptions,
+  allowRequest: (req, callback) => {
+    callback(null, isAllowedOrigin(req.headers.origin));
   },
 });
+setSendingJobIo(io);
 
 // ✅ Trust proxy for secure deployments (supports Render/Vercel and other proxies)
-app.set('trust proxy', 1);
+app.set('trust proxy', false);
 
 // Middleware
 app.use(
@@ -148,16 +132,6 @@ app.use((req, res, next) => {
 // ✅ IP handling is now managed through GlobalAdmin authorized IP system
 // Use real client IPs - no longer using hardcoded TEST_PUBLIC_IP mock
 
-const corsOptions = {
-  origin: (origin, callback) => {
-    if (isAllowedOrigin(origin)) return callback(null, true);
-    return callback(new Error('CORS origin not allowed'));
-  },
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  credentials: true,
-  optionsSuccessStatus: 200,
-};
-
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
 
@@ -179,13 +153,8 @@ app.use('/api/', limiter);
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-// Serve static files from uploads directory with CORS headers
-app.use('/uploads', (req, res, next) => {
-  // Allow all origins to access static files (logos, images, etc.)
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type');
-  res.removeHeader('Access-Control-Allow-Credentials');
+// Serve static files from uploads directory with the same origin policy as the API.
+app.use('/uploads', cors(corsOptions), (req, res, next) => {
   // Allow uploads to be accessed without CSP restrictions
   res.removeHeader('Content-Security-Policy');
   if (req.method === 'OPTIONS') {
@@ -249,6 +218,14 @@ app.use('/api/sms', smsRoutes);
 app.use('/sms', smsRoutes);
 app.use('/api/composition', compositionRoutes);
 app.use('/composition', compositionRoutes);
+app.use('/api/sorter', sorterRoutes);
+app.use('/sorter', sorterRoutes);
+app.use('/api/email-verifier', emailVerifierRoutes);
+app.use('/email-verifier', emailVerifierRoutes);
+app.use('/api/sender-license', senderLicenseRoutes);
+app.use('/sender-license', senderLicenseRoutes);
+app.use('/api/global-license', globalLicenseRoutes);
+app.use('/global-license', globalLicenseRoutes);
 app.use('/api/notes', authenticateToken, notesRoutes);
 app.use('/notes', authenticateToken, notesRoutes);
 
@@ -260,8 +237,10 @@ app.use('/global-admin', globalAdminRoutes);
 // Health check
 // ---------------------
 app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'OK',
+  const databaseReady = mongoose.connection.readyState === 1;
+  res.status(databaseReady ? 200 : 503).json({
+    status: databaseReady ? 'OK' : 'STARTING',
+    database: databaseReady ? 'connected' : 'connecting',
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
   });
@@ -345,8 +324,9 @@ app.post('/api/admin/test-email', authenticateToken, async (req, res) => {
 // ---------------------
 app.use((err, req, res, next) => {
   console.error(err.stack);
-  res.status(500).json({
-    message: 'Something went wrong!',
+  const isCorsRejection = err.message === 'CORS origin not allowed';
+  res.status(isCorsRejection ? 403 : 500).json({
+    message: isCorsRejection ? 'Origin not allowed' : 'Something went wrong!',
     error: process.env.NODE_ENV === 'development' ? err.message : undefined,
   });
 });
@@ -356,8 +336,8 @@ app.use('*', (req, res) => {
   res.status(404).json({ message: 'Route not found' });
 });
 
-const DEFAULT_PORT = 5000;
-let PORT = Number(process.env.PORT) || DEFAULT_PORT;
+const PORT = Number(process.env.PORT || 5000);
+const HOST = process.env.HOST || '127.0.0.1';
 
 // Bank encryption support has been retired. The old validation function
 // is kept for reference but no longer performs any checks or requires
@@ -367,66 +347,81 @@ function validateEncryptionKeyOnStartup() {
   // no-op
 }
 
-async function findAvailablePort(startPort = DEFAULT_PORT, maxAttempts = 50) {
-  for (let i = 0; i < maxAttempts; i++) {
-    const candidatePort = startPort + i;
-    const available = await new Promise((resolve) => {
-      const tester = net.createServer();
-      tester.once('error', () => {
-        resolve(false);
-      });
-      tester.once('listening', () => {
-        tester.close(() => resolve(true));
-      });
-      tester.listen(candidatePort, '127.0.0.1');
-    });
+let mongoConnectPromise = null;
+let mongoRetryTimer = null;
+let jobsRecovered = false;
 
-    if (available) {
-      return candidatePort;
+async function connectToMongo() {
+  if (mongoose.connection.readyState === 1) return;
+  if (mongoConnectPromise) return mongoConnectPromise;
+
+  mongoConnectPromise = mongoose.connect(
+    process.env.MONGODB_URI,
+    {
+      serverSelectionTimeoutMS: 30000,
+      connectTimeoutMS: 20000,
+      socketTimeoutMS: 60000,
+      family: 4,
+      retryReads: true,
+      retryWrites: true,
     }
-  }
+  ).then(async () => {
+    console.log('Connected to MongoDB successfully');
+    if (!jobsRecovered) {
+      jobsRecovered = true;
+      try {
+        await recoverQueuedJobs();
+        console.log('Recovered queued and interrupted sending jobs');
+        const sorterJobsRecovered = await recoverSorterJobs();
+        console.log(`Recovered ${sorterJobsRecovered} interrupted Email Sorter task(s) as paused`);
+        const verifierJobsRecovered = await recoverEmailVerificationJobs();
+        console.log(`Recovered ${verifierJobsRecovered} interrupted Email Verifier task(s) as paused`);
+      } catch (recoveryError) {
+        jobsRecovered = false;
+        console.error('Failed to recover sending jobs:', recoveryError.message);
+      }
+    }
+  }).catch((error) => {
+    console.error(`MongoDB connection unavailable: ${error.message}`);
+    throw error;
+  }).finally(() => {
+    mongoConnectPromise = null;
+  });
 
-  throw new Error(`No available ports found starting at ${startPort}`);
+  return mongoConnectPromise;
+}
+
+function scheduleMongoRetry() {
+  if (mongoRetryTimer) return;
+  mongoRetryTimer = setTimeout(() => {
+    mongoRetryTimer = null;
+    connectToMongo().catch(() => {});
+  }, 15000);
 }
 
 async function startServer() {
   try {
     validateEncryptionKeyOnStartup();
 
-    console.log('Connecting to MongoDB...');
-    const dbConnectPromise = mongoose.connect(
-      process.env.MONGODB_URI || 'mongodb://localhost:27017/marketbook-solution'
-    );
-
-    // Start listening before DB connectivity completes so the app can open quickly
-    const requestedPort = Number(process.env.PORT) || DEFAULT_PORT;
-    const chosenPort = await findAvailablePort(requestedPort, 50);
-    PORT = chosenPort;
-    process.env.PORT = String(PORT);
-
     const serverReadyPromise = new Promise((resolve, reject) => {
       server.once('error', (err) => {
         reject(err);
       });
 
-      server.listen(PORT, '0.0.0.0', () => {
-        console.log(`Server running on port ${PORT}`);
-        console.log(`Frontend URL: ${process.env.FRONTEND_URL || 'http://localhost:5173'}`);
+      server.listen(PORT, HOST, () => {
+        process.env.PORT = String(PORT);
+        console.log(`Server running on http://${HOST}:${PORT}`);
+        console.log(`Frontend origin: ${process.env.FRONTEND_URL || 'file:// (Electron)'}`);
         resolve();
       });
     });
+    await serverReadyPromise;
 
-    await Promise.all([serverReadyPromise, dbConnectPromise]);
-    console.log('Connected to MongoDB successfully');
-    try {
-      await recoverQueuedJobs();
-      console.log('Recovered queued and interrupted sending jobs');
-    } catch (recoveryError) {
-      console.error('Failed to recover sending jobs:', recoveryError.message);
-    }
-
-    // Start the email reminder job
-    // email reminder job removed
+    console.log('Starting MongoDB connection...');
+    connectToMongo().catch((error) => {
+        console.error('Initial MongoDB connection failed; automatic retry will continue:', error.message);
+    });
+    return true;
   } catch (error) {
     console.error('Failed to start server:', error.message);
     console.error('Error details:', error);
@@ -437,7 +432,7 @@ async function startServer() {
     } catch (closeError) {
       console.warn('Error closing server after failed startup:', closeError.message);
     }
-    throw error;
+    return false;
   }
 }
 
@@ -446,30 +441,59 @@ async function startServer() {
 // ---------------------
 mongoose.connection.on('error', (error) => {
   console.error('MongoDB connection error:', error);
+  scheduleMongoRetry();
+});
+
+mongoose.connection.on('connected', () => {
+  if (mongoRetryTimer) {
+    clearTimeout(mongoRetryTimer);
+    mongoRetryTimer = null;
+  }
 });
 
 mongoose.connection.on('disconnected', () => {
   console.log('MongoDB disconnected');
+  scheduleMongoRetry();
 });
 
-// Graceful shutdown
-process.on('SIGINT', async () => {
-  console.log('Shutting down gracefully...');
+async function stopServer() {
+  if (mongoRetryTimer) {
+    clearTimeout(mongoRetryTimer);
+    mongoRetryTimer = null;
+  }
+
   try {
+    closeSmtpTransports();
     await mongoose.connection.close();
     console.log('MongoDB connection closed');
-    server.close(() => {
-      console.log('Server closed');
-      process.exit(0);
+    await new Promise((resolve, reject) => {
+      if (!server.listening) return resolve();
+      server.close((error) => {
+        if (error) return reject(error);
+        resolve();
+      });
     });
+    console.log('Server closed');
   } catch (error) {
     console.error('Error during shutdown:', error);
-    process.exit(1);
+    throw error;
   }
-});
+}
 
-startServer();
+// Graceful shutdown
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, async () => {
+    console.log('Shutting down gracefully...');
+    try {
+      await stopServer();
+      process.exit(0);
+    } catch (error) {
+      process.exit(1);
+    }
+  });
+}
 
-module.exports = { io };
+const serverStartup = startServer();
 
+module.exports = { io, stopServer, serverStartup };
 

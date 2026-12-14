@@ -7,9 +7,11 @@ const { normalizePhone, sendSmsWithProvider } = require('../utils/smsProviders.j
 const { createOperationController, createOperationRegistry } = require('../utils/operationController.js');
 const SendingJob = require('../models/SendingJob.js');
 const { startSendingJob } = require('../services/sendingJobs.js');
+const { SENDER_PRODUCT_ID, requireProductEntitlement } = require('../services/sorterLicensing.js');
 
 const router = express.Router();
 const operationRegistry = createOperationRegistry();
+const requireSenderLicense = requireProductEntitlement(SENDER_PRODUCT_ID, 'Sender License', 'SENDER_LICENSE_REQUIRED');
 
 // Save SMS settings
 router.post('/settings', authenticateToken, requireUser, async (req, res) => {
@@ -38,7 +40,7 @@ router.get('/settings', authenticateToken, requireUser, async (req, res) => {
 });
 
 // Send SMS
-router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, async (req, res) => {
+router.post('/send', authenticateToken, requireUser, requireSenderLicense, requireAuthorizedIp, async (req, res) => {
   try {
     const userId = req.user._id;
     {

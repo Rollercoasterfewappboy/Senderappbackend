@@ -4,25 +4,146 @@
  * SENDERS UTILS - EMAIL
  * --------------------------------------------------
  * This module accepts raw HTML from callers and forwards it directly to the
- * chosen email provider.  Strict rules:
+ * chosen email provider. Strict rules:
  *   * HTML must NOT be escaped or sanitized here.
- *   * The html parameter is treated as fully-formed and will be logged.
+ *   * The html parameter is treated as fully-formed and sent without content logging by default.
  *   * Always send as multipart/alternative (see sendEmailWithProvider logic).
  *   * Inline CSS should be preserved intact; callers must avoid broken <a> tags.
  *   * Any sanitization helpers now return input unchanged with a warning.
  * 
- * Additionally, the module implements an internal rate-limiting queue
- * (currently configured for 2 requests per second) that throttles outbound
- * provider requests and automatically retries transient 429/rate-limit
- * failures.  This prevents the "rate_limit_exceeded" errors seen when
- * sending to many recipients rapidly.
+ * Non-SMTP provider requests use an internal rate-limiting queue that
+ * automatically retries transient 429/rate-limit failures. SMTP pacing and
+ * connection limits are coordinated by the SMTP rate manager.
  */
 
 const nodemailer = require('nodemailer');
 const axios = require('axios');
 const fs = require('fs');
+const crypto = require('crypto');
 const { htmlToPlainText } = require('./htmlToPlainText.js');
 const SmtpLog = require('../models/SmtpLog.js');
+const EmailProvider = require('../models/EmailProvider.js');
+const { withSmtpRatePermit } = require('../services/smtpRateManager.js');
+const { getDelayMilliseconds, normalizeSmtpConfig } = require('./smtpConfiguration.js');
+
+const smtpTransporters = new Map();
+const SMTP_TRANSPORT_IDLE_MS = 5 * 60 * 1000;
+
+function getSmtpTransport(providerDoc, smtp, config) {
+  const accountId = String(smtp._id || `${smtp.host}:${smtp.port}:${smtp.username || ''}`);
+  const cacheKey = `${providerDoc._id}:${accountId}`;
+  const fingerprint = crypto.createHash('sha256').update(JSON.stringify({
+    ...config,
+    maxConnections: Math.max(1, Math.min(30, Number(smtp.maxConcurrentConnections) || 1)),
+  })).digest('hex');
+  let entry = smtpTransporters.get(cacheKey);
+
+  if (entry && entry.fingerprint !== fingerprint) {
+    clearTimeout(entry.idleTimer);
+    entry.transporter.close();
+    smtpTransporters.delete(cacheKey);
+    entry = null;
+  }
+  if (!entry) {
+    entry = {
+      fingerprint,
+      transporter: nodemailer.createTransport({
+        ...config,
+        pool: true,
+        maxConnections: Math.max(1, Math.min(30, Number(smtp.maxConcurrentConnections) || 1)),
+        maxMessages: 100,
+      }),
+      activeCalls: 0,
+      idleTimer: null,
+    };
+    smtpTransporters.set(cacheKey, entry);
+  }
+
+  clearTimeout(entry.idleTimer);
+  entry.idleTimer = setTimeout(() => {
+    if (entry.activeCalls > 0) {
+      entry.idleTimer = setTimeout(() => {
+        if (entry.activeCalls === 0 && smtpTransporters.get(cacheKey) === entry) {
+          entry.transporter.close();
+          smtpTransporters.delete(cacheKey);
+        }
+      }, SMTP_TRANSPORT_IDLE_MS);
+      entry.idleTimer.unref?.();
+      return;
+    }
+    if (smtpTransporters.get(cacheKey) === entry) {
+      entry.transporter.close();
+      smtpTransporters.delete(cacheKey);
+    }
+  }, SMTP_TRANSPORT_IDLE_MS);
+  entry.idleTimer.unref?.();
+  return { entry, cacheKey };
+}
+
+function closeSmtpTransports(providerId) {
+  for (const [cacheKey, entry] of smtpTransporters) {
+    if (providerId && !cacheKey.startsWith(`${providerId}:`)) continue;
+    clearTimeout(entry.idleTimer);
+    entry.transporter.close();
+    smtpTransporters.delete(cacheKey);
+  }
+}
+
+function isUncertainSmtpOutcome(error) {
+  if (!error) return false;
+  const responseCode = Number(error.responseCode);
+  if (responseCode >= 400 && responseCode < 500) return false;
+  if (responseCode >= 500) return false;
+  return ['DATA', 'QUIT'].includes(String(error.command || '').toUpperCase()) &&
+    ['ETIMEDOUT', 'ECONNRESET', 'EPIPE', 'ESOCKET'].includes(String(error.code || '').toUpperCase());
+}
+
+function isTemporarySmtpFailure(error) {
+  if (!error) return false;
+  if (Number(error.response?.status) === 429) return true;
+  const responseCode = Number(error.responseCode);
+  if (responseCode >= 400 && responseCode < 500) return true;
+  if (responseCode >= 500 || error.code === 'EAUTH') return false;
+  return ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ESOCKET', 'ENETUNREACH'].includes(String(error.code || '').toUpperCase());
+}
+
+function getRetryAfterMs(error) {
+  const retryAfter = error?.response?.headers?.['retry-after'] || error?.retryAfter;
+  if (retryAfter !== undefined && retryAfter !== null) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+    const date = new Date(retryAfter).getTime();
+    if (Number.isFinite(date)) return Math.max(0, date - Date.now());
+  }
+  const text = `${error?.response || ''} ${error?.message || ''}`;
+  const match = text.match(/retry(?:\s+after|\s+in)?\s+(\d+)\s*(seconds?|secs?|minutes?|mins?)/i);
+  if (!match) return null;
+  const multiplier = /min/i.test(match[2]) ? 60000 : 1000;
+  return Number(match[1]) * multiplier;
+}
+
+async function persistSmtpSubmission(providerId, smtp, expected, submittedAt) {
+  if (!smtp._id) return true;
+  const expectedValue = expected ? new Date(expected) : null;
+  const result = await EmailProvider.updateOne({
+    _id: providerId,
+    smtp: { $elemMatch: { _id: smtp._id, lastSubmissionAt: expectedValue } },
+  }, {
+    $set: { 'smtp.$[account].lastSubmissionAt': submittedAt },
+  }, {
+    arrayFilters: [{ 'account._id': smtp._id }],
+  });
+  return result.modifiedCount === 1;
+}
+
+async function readSmtpSubmission(providerId, smtp) {
+  if (!smtp._id) return null;
+  const provider = await EmailProvider.findOne({
+    _id: providerId,
+    'smtp._id': smtp._id,
+  }).select('smtp._id smtp.lastSubmissionAt').lean();
+  return (provider?.smtp || []).find((account) => String(account._id) === String(smtp._id))?.lastSubmissionAt || null;
+}
 
 // Helper to inject CTA button into HTML
 function injectCtaIntoHtml(htmlContent, ctaText, ctaLink) {
@@ -79,6 +200,38 @@ function minifyHtml(html) {
   return html.replace(/\r?\n/g, ' ')
              .replace(/\s{2,}/g, ' ')
              .trim();
+}
+
+function wasRecipientExplicitlyAccepted(sendResult, recipient) {
+  const expectedAddress = String(recipient || '').trim().toLowerCase();
+  if (!expectedAddress || !Array.isArray(sendResult?.accepted)) return false;
+  const normalizeAddress = (entry) => {
+    const address = typeof entry === 'string' ? entry : entry?.address;
+    if (!address) return '';
+    const match = String(address).match(/<([^>]+)>/);
+    return (match ? match[1] : address).trim().toLowerCase();
+  };
+  return sendResult.accepted.map(normalizeAddress).includes(expectedAddress);
+}
+
+function wasSmtpRecipientAccepted(sendResult, recipient) {
+  const expectedAddress = String(recipient || '').trim().toLowerCase();
+  if (!expectedAddress) return false;
+  const normalizeAddress = (entry) => {
+    const address = typeof entry === 'string' ? entry : entry?.address;
+    if (!address) return '';
+    const match = String(address).match(/<([^>]+)>/);
+    return (match ? match[1] : address).trim().toLowerCase();
+  };
+  const accepted = Array.isArray(sendResult?.accepted)
+    ? sendResult.accepted.map(normalizeAddress)
+    : null;
+  const rejected = Array.isArray(sendResult?.rejected)
+    ? sendResult.rejected.map(normalizeAddress)
+    : [];
+
+  if (rejected.includes(expectedAddress)) return false;
+  return accepted ? accepted.includes(expectedAddress) : true;
 }
 
 // Insert invisible breakpoints every ~72 characters so quoted-printable
@@ -150,14 +303,13 @@ function addSafeBreaks(html) {
 }
 
 // =====================
-// RATE LIMITER (2 req/sec)
+// NON-SMTP PROVIDER RATE LIMITER (2 req/sec)
 // =====================
-// Simple in-memory queuing system that ensures we don’t exceed the
-// provider’s rate limit of two requests per second.  If a request
+// Simple in-memory queuing system for API providers that ensures we don’t exceed
+// the configured request rate. If a request
 // receives a 429/rate_limit error it will be retried automatically a
-// limited number of times with a short delay.  The limiter is shared
-// across all callers of sendEmailWithProvider so multiple concurrent
-// sends are throttled globally.
+// limited number of times with a short delay. SMTP uses the per-account rate
+// manager below instead.
 const RATE_LIMIT_INTERVAL_MS = 500; // 1000ms / 2 = 500ms between requests
 const MAX_RATE_LIMIT_RETRIES = 3;
 
@@ -270,25 +422,16 @@ function validateHtmlIntegrity(htmlContent) {
   return true;
 }
 
-async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, bodyPlainText, ctaText, ctaLink, replyTo, fromName, fromEmail, attachments, operationController }) {
+async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, bodyPlainText, ctaText, ctaLink, replyTo, fromName, fromEmail, attachments, operationController, workerId, sendingControl, onConnectionChange, onSubmissionReserved, onSubmissionStarted, onSubmissionFinished }) {
+  let smtpSendMs = 0;
+  const console = {
+    ...globalThis.console,
+    log: (...args) => {
+      if (process.env.DEBUG_EMAIL_SENDER === 'true') globalThis.console.log(...args);
+    },
+  };
   try {
     operationController?.throwIfCancelled?.();
-    console.log('\n\n⚠️⚠️⚠️ [emailSenders] sendEmailWithProvider() CALLED ⚠️⚠️⚠️');
-    console.log('[emailSenders] Subject:', subject);
-    console.log('[emailSenders] Recipients - To:', to, 'BCC:', bcc);
-    console.log('[emailSenders] HTML Body Details:', {
-      length: body?.length || 0,
-      hasDoctype: body?.includes('<!DOCTYPE') ? 'YES' : 'NO',
-      hasHtmlTag: body?.includes('<html') ? 'YES' : 'NO',
-      hasBodyTag: body?.includes('<body') ? 'YES' : 'NO',
-      preview: body?.substring(0, 300) || 'EMPTY',
-    });
-    console.log('[emailSenders] Plain Text Details:', {
-      bodyPlainText: bodyPlainText?.substring(0, 100) || 'NOT PROVIDED',
-      type: typeof bodyPlainText,
-      length: bodyPlainText?.length || 0,
-    });
-    console.log('[emailSenders] CTA:', { ctaText: ctaText?.substring(0, 50) || 'NOT SET', ctaLink: ctaLink?.substring(0, 50) || 'NOT SET' });
     
     // ✅ CRITICAL: Validate HTML integrity before proceeding
     const htmlIsValid = validateHtmlIntegrity(body);
@@ -445,19 +588,6 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
       isPlainText: !isHtmlContent(plainText) ? 'YES (GOOD)' : 'NO (STILL HAS HTML)',
       willBeSent: plainText && plainText.length > 0 ? 'YES' : 'NO',
     });
-    console.log(`[emailSenders] Recipients - To: ${JSON.stringify(to)}, BCC: ${JSON.stringify(bcc)}`);
-    console.log(`[emailSenders] HTML preview (first 160): ${String(htmlContent || '').substring(0, 160)}...`);
-    console.log(`[emailSenders] HTML contains angle-brackets? ${/<[^>]+>/.test(String(htmlContent || ''))}`);
-    console.log(`[emailSenders] HTML contains CTA? ${htmlContent?.includes(ctaText) || htmlContent?.includes(ctaLink) ? 'YES' : 'NO'}`);
-    console.log(`[emailSenders] Plain text preview: ${plainText?.substring(0, 100)}...`);
-    console.log(`[emailSenders] Plain text length: ${plainText?.length || 0} chars`);
-    console.log(`[emailSenders] Plain text contains CTA? ${plainText?.includes(ctaText) || plainText?.includes(ctaLink) ? 'YES' : 'NO'}`);
-    console.log(`[emailSenders] Plain text was ${bodyPlainText ? 'PROVIDED' : 'AUTO-GENERATED'}`);
-    console.log(`[emailSenders] CTA Text: ${ctaText ? 'YES - ' + ctaText.substring(0, 100) : 'Not provided'}`);
-    console.log(`[emailSenders] CTA Link: ${ctaLink ? 'YES - ' + ctaLink.substring(0, 100) : 'Not provided'}`);
-    console.log(`[emailSenders] From: ${fromField}`);
-    console.log(`[emailSenders] Subject: ${subject}`);
-
     if (providerDoc.provider === 'smtp') {
       // Get enabled SMTP configs (support legacy single-object format too)
       const smtpConfigs = Array.isArray(providerDoc.smtp)
@@ -478,7 +608,7 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
 
       // Try each SMTP config in order until one succeeds
       for (let i = 0; i < smtpConfigs.length; i += 1) {
-        const smtp = smtpConfigs[i];
+        const smtp = normalizeSmtpConfig(smtpConfigs[i]);
         const logBase = {
           userId,
           smtpName: smtp.name || `config-${i + 1}`,
@@ -489,7 +619,11 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
 
         try {
           console.log(`[emailSenders] Attempting SMTP: ${smtp.name} (${smtp.host}:${smtp.port})`);
-          await SmtpLog.create({ ...logBase, action: 'send_attempt' });
+          try {
+            await SmtpLog.create({ ...logBase, action: 'send_attempt' });
+          } catch (logError) {
+            console.error('[emailSenders] Failed to record SMTP attempt:', logError.message);
+          }
 
           if (!smtp.host) {
             throw new Error(`SMTP config "${smtp.name}" missing host`);
@@ -512,13 +646,14 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
           }
 
           // Build transport config with explicit timeouts (match settings/test)
+          const connectionTimeout = smtp.connectionTimeout || 30000;
           const transportConfig = {
             host: smtp.host,
             port: Number(smtp.port || 587),
             logger: false,
-            connectionTimeout: 10000,
-            greetingTimeout: 10000,
-            socketTimeout: 10000,
+            connectionTimeout,
+            greetingTimeout: connectionTimeout,
+            socketTimeout: connectionTimeout,
           };
 
           // Handle encryption settings (identical to test endpoint)
@@ -542,20 +677,14 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
           }
           // If requireAuth is false, do NOT set transportConfig.auth (Nodemailer will connect without AUTH)
 
-          console.log('[emailSenders] SMTP transportConfig:', transportConfig);
-
-          const transporter = nodemailer.createTransport(transportConfig);
-
-          // perform a quick verify step before attempting to send; this mirrors
-          // the behaviour of /settings/test and gives us a clearer error message
-          // if the network or TLS handshake is failing.
-          try {
-            const verifyInfo = await transporter.verify();
-            console.log('[emailSenders] SMTP transporter.verify() succeeded:', verifyInfo);
-          } catch (verifyErr) {
-            console.warn('[emailSenders] SMTP transporter.verify() warning before send:', verifyErr && verifyErr.message);
-            // don't throw here, we'll attempt sendMail below and let its error bubble
-          }
+          const { entry, cacheKey } = getSmtpTransport(providerDoc, smtp, transportConfig);
+          console.log('[emailSenders] Using SMTP transport:', {
+            host: transportConfig.host,
+            port: transportConfig.port,
+            secure: transportConfig.secure,
+            authenticated: Boolean(transportConfig.auth),
+            connectionTimeout: transportConfig.connectionTimeout,
+          });
 
           // Workaround: some SMTP servers reject/timeout when `to` is empty even if bcc present.
           // ensure at least one recipient appears in `to` when using only BCC.
@@ -604,35 +733,100 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
           });
           console.log(`[SMTP] Sending multipart/alternative email (HTML + Plain Text)`);
 
-          // Rate-limited send - ensure we don't exceed 2 requests per second
           operationController?.throwIfCancelled?.();
-          const sendResult = await rateLimiter.enqueue(() => transporter.sendMail(mailOptions));
-          console.log(`[SMTP] Email sent successfully - Result:`, sendResult);
+          const primaryRecipient = Array.isArray(toField) ? toField[0] : toField;
+          entry.activeCalls += 1;
+          let sendResult;
+          try {
+            sendResult = await withSmtpRatePermit({
+              accountKey: cacheKey,
+              workerId,
+              maxConnections: smtp.maxConcurrentConnections,
+              delayScope: smtp.delayScope,
+              delayMs: getDelayMilliseconds(smtp),
+              readLastSubmission: () => readSmtpSubmission(providerDoc._id, smtp),
+              persistLastSubmission: (expected, submittedAt) => persistSmtpSubmission(providerDoc._id, smtp, expected, submittedAt),
+              control: sendingControl,
+              onConnectionChange,
+              onSubmissionReserved,
+              onSubmissionStarted,
+              onSubmissionFinished,
+            }, async () => {
+              const smtpStartedAt = Date.now();
+              try {
+                return await entry.transporter.sendMail(mailOptions);
+              } finally {
+                smtpSendMs += Date.now() - smtpStartedAt;
+              }
+            });
+          } finally {
+            entry.activeCalls = Math.max(0, entry.activeCalls - 1);
+          }
+          if (!wasSmtpRecipientAccepted(sendResult, primaryRecipient)) {
+            throw new Error(`SMTP did not accept recipient ${primaryRecipient}`);
+          }
           usedConfig = smtp;
-          await SmtpLog.create({
-            ...logBase,
-            action: 'send_success',
-            messageId: sendResult?.messageId || '',
-          });
-          return { success: true, smtpUsed: smtp.name };
+          try {
+            await SmtpLog.create({
+              ...logBase,
+              action: 'send_success',
+              messageId: sendResult?.messageId || '',
+            });
+          } catch (logError) {
+            console.error('[emailSenders] Failed to record SMTP success:', logError.message);
+          }
+          return { success: true, smtpUsed: smtp.name, smtpSendMs };
 
         } catch (error) {
           console.error(`[emailSenders] ❌ FAILED with SMTP: ${smtp.name}, Error: ${error.message}`);
+          const attemptedRecipient = Array.isArray(to) && to.length
+            ? to[0]
+            : Array.isArray(bcc) && bcc.length
+              ? bcc[0]
+              : to || bcc;
+          if (wasRecipientExplicitlyAccepted(error, attemptedRecipient)) {
+            usedConfig = smtp;
+            try {
+              await SmtpLog.create({
+                ...logBase,
+                action: 'send_success',
+                messageId: error.messageId || '',
+              });
+            } catch (logError) {
+              console.error('[emailSenders] Failed to record SMTP acceptance:', logError.message);
+            }
+            return { success: true, smtpUsed: smtp.name, smtpSendMs };
+          }
           lastError = error;
-          await SmtpLog.create({
-            ...logBase,
-            action: 'send_failure',
-            error: error.message,
-          });
+          try {
+            await SmtpLog.create({
+              ...logBase,
+              action: 'send_failure',
+              error: error.message,
+            });
+          } catch (logError) {
+            console.error('[emailSenders] Failed to record SMTP failure:', logError.message);
+          }
+
+          if (isUncertainSmtpOutcome(error)) {
+            error.code = 'SMTP_OUTCOME_UNCERTAIN';
+            lastError = error;
+            break;
+          }
+          if (error.code === 'SENDING_CANCELLED') break;
 
           // If there is another SMTP config to try, log a failover event
           if (i < smtpConfigs.length - 1) {
             const next = smtpConfigs[i + 1];
-            await SmtpLog.create({
-              ...logBase,
-              action: 'failover',
-              error: `Failing over to ${next.name || `config-${i + 2}`}`,
-            });
+            try {
+              await SmtpLog.create({
+                ...logBase,
+                action: 'failover',
+                error: `Failing over to ${next.name || `config-${i + 2}`}`,
+              });
+            } catch (logError) {
+              console.error('[emailSenders] Failed to record SMTP failover:', logError.message);
+            }
           }
 
           // Continue to next SMTP
@@ -641,7 +835,8 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
 
       // All SMTPs failed
       console.error(`[emailSenders] ❌ All SMTP configs failed. Last error: ${lastError?.message}`);
-      throw new Error(`All SMTP servers failed. Last error: ${lastError?.message}`);
+      if (lastError) throw lastError;
+      throw new Error('All SMTP servers failed.');
     } else if (providerDoc.provider === 'aws') {
       if (!providerDoc.smtp?.host) {
         throw new Error('SMTP host not configured for AWS');
@@ -833,8 +1028,17 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
       }
     }
     console.error(`[emailSenders] ERROR - Provider: ${providerDoc?.provider}, Error:`, errMsg);
-    console.error(`[emailSenders] Full error stack:`, error);
-    return { success: false, error: errMsg };
+    return {
+      success: false,
+      error: errMsg,
+      errorCode: error.code || null,
+      responseCode: Number(error.responseCode) || null,
+      smtpCommand: error.command || null,
+      retryAfterMs: getRetryAfterMs(error),
+      temporary: isTemporarySmtpFailure(error),
+      uncertain: error.code === 'SMTP_OUTCOME_UNCERTAIN' || isUncertainSmtpOutcome(error),
+      smtpSendMs,
+    };
   }
 }
 
@@ -5749,4 +5953,13 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
 
 
 
-module.exports = { decodeHtmlEntities, minifyHtml, addSafeBreaks, sendEmailWithProvider }
+module.exports = {
+  decodeHtmlEntities,
+  minifyHtml,
+  addSafeBreaks,
+  sendEmailWithProvider,
+  wasSmtpRecipientAccepted,
+  isTemporarySmtpFailure,
+  isUncertainSmtpOutcome,
+  closeSmtpTransports,
+};

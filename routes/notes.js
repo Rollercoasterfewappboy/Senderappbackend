@@ -18,6 +18,8 @@ const {
 } = require('../utils/mediaUpload.js')
 
 const crypto = require('crypto')
+const { SENDER_PRODUCT_ID, requireProductEntitlement } = require('../services/sorterLicensing.js')
+const requireSenderLicense = requireProductEntitlement(SENDER_PRODUCT_ID, 'Sender License', 'SENDER_LICENSE_REQUIRED')
 
 // Helper: replace braced placeholders {PLACEHOLDER}
 function replaceBracedPlaceholders(content, placeholders) {
@@ -615,7 +617,7 @@ router.get('/sent-reminders/list', authenticateToken, requireUser, requireNotepa
 // =====================
 // Any authenticated user can send their own notes
 // If note has a scheduled date, send immediately AND schedule a second send for that date
-router.post('/:id/send', authenticateToken, requireUser, requireAuthorizedIp, async (req, res) => {
+router.post('/:id/send', authenticateToken, requireUser, requireSenderLicense, requireAuthorizedIp, async (req, res) => {
   try {
     const { recipientEmails, customMessage, fromName, fromEmail, callToActionText, callLink, replyTo, clientPublicIP } = req.body
     const noteId = req.params.id

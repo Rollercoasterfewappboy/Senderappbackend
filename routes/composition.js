@@ -1,23 +1,13 @@
 const express = require('express');
-const net = require('net');
 const { authenticateToken, requireUser } = require('../middleware/auth.js');
 const Draft = require('../models/Draft.js');
 const SendingJob = require('../models/SendingJob.js');
 const User = require('../models/User.js');
+const { normalizeIp, isPublicIp } = require('../utils/ipAddress.js');
+const { registerSelfManagedIp } = require('../utils/sendingIpRegistration.js');
+const { pauseSendingJob, resumeSendingJob, cancelSendingJob } = require('../services/sendingJobs.js');
 
 const router = express.Router();
-
-function normalizeIp(ip) {
-  if (!ip) return '';
-  let value = String(ip).trim().toLowerCase();
-  if (value.startsWith('::ffff:')) value = value.replace('::ffff:', '');
-  return value;
-}
-
-function validIp(ip) {
-  const value = normalizeIp(ip);
-  return net.isIP(value) === 4 || net.isIP(value) === 6;
-}
 
 router.get('/drafts', authenticateToken, requireUser, async (req, res) => {
   const type = String(req.query.type || '').toLowerCase();
@@ -37,11 +27,37 @@ router.get('/drafts/active/:type', authenticateToken, requireUser, async (req, r
 router.put('/drafts/active/:type', authenticateToken, requireUser, async (req, res) => {
   const type = String(req.params.type).toLowerCase();
   if (!['email', 'sms'].includes(type)) return res.status(400).json({ success: false, error: 'Invalid draft type' });
-  let draft = await Draft.findOne({ userId: req.user._id, type, isActive: true }).sort({ updatedAt: -1 });
-  if (!draft) draft = new Draft({ userId: req.user._id, type, isActive: true });
-  draft.data = req.body.data || req.body || {};
-  draft.title = req.body.title || (type === 'email' ? draft.data.subject : draft.data.message) || '';
-  await draft.save();
+  const data = req.body.data || req.body || {};
+  const title = req.body.title || (type === 'email' ? data.form?.subject : data.message) || '';
+  const savedAt = Number(data.savedAt);
+  const query = { userId: req.user._id, type, isActive: true };
+  const existing = await Draft.findOne(query).sort({ updatedAt: -1 });
+  let draft;
+
+  if (existing && savedAt > 0) {
+    draft = await Draft.findOneAndUpdate(
+      {
+        _id: existing._id,
+        $or: [
+          { 'data.savedAt': { $lte: savedAt } },
+          { 'data.savedAt': { $exists: false } },
+        ],
+      },
+      { $set: { data, title, isActive: true } },
+      { new: true, runValidators: true },
+    );
+    if (!draft) {
+      draft = await Draft.findById(existing._id);
+      return res.json({ success: true, draft, stale: true });
+    }
+  } else if (existing) {
+    existing.data = data;
+    existing.title = title;
+    await existing.save();
+    draft = existing;
+  } else {
+    draft = await Draft.create({ userId: req.user._id, type, title, data, isActive: true });
+  }
   res.json({ success: true, draft });
 });
 
@@ -82,74 +98,74 @@ router.get('/sending-jobs/:id', authenticateToken, requireUser, async (req, res)
 });
 
 router.post('/sending-jobs/:id/cancel', authenticateToken, requireUser, async (req, res) => {
-  const job = await SendingJob.findOne({ _id: req.params.id, userId: req.user._id });
+  let job = await SendingJob.findOne({ _id: req.params.id, userId: req.user._id });
   if (!job) return res.status(404).json({ success: false, error: 'Sending job not found' });
   if (job.status === 'Completed' || job.status === 'Failed' || job.status === 'Cancelled') {
     return res.json({ success: true, job });
   }
-  job.cancellationRequested = true;
-  job.cancellationRequestedAt = new Date();
-  job.status = 'Cancellation Requested';
-  await job.save();
+  job = await cancelSendingJob(job._id);
+  res.json({ success: true, job });
+});
+
+router.post('/sending-jobs/:id/pause', authenticateToken, requireUser, async (req, res) => {
+  const existing = await SendingJob.findOne({ _id: req.params.id, userId: req.user._id });
+  if (!existing) return res.status(404).json({ success: false, error: 'Sending job not found' });
+  const job = await pauseSendingJob(existing._id);
+  res.json({ success: true, job });
+});
+
+router.post('/sending-jobs/:id/resume', authenticateToken, requireUser, async (req, res) => {
+  const existing = await SendingJob.findOne({ _id: req.params.id, userId: req.user._id });
+  if (!existing) return res.status(404).json({ success: false, error: 'Sending job not found' });
+  const job = await resumeSendingJob(existing._id);
   res.json({ success: true, job });
 });
 
 router.get('/sending-ip', authenticateToken, requireUser, async (req, res) => {
-  const user = await User.findById(req.user._id).select('selfManagedIp selfManagedIpRegisteredAt selfManagedIpUpdatedAt');
-  res.json({
-    success: true,
-    ip: user?.selfManagedIp || null,
-    status: user?.selfManagedIp ? 'Authorized' : 'Not Registered',
-    registeredAt: user?.selfManagedIpRegisteredAt || null,
-    updatedAt: user?.selfManagedIpUpdatedAt || null,
-  });
+  try {
+    const user = await User.findById(req.user._id).select('selfManagedIp selfManagedIpRegisteredAt selfManagedIpUpdatedAt');
+    if (!user) return res.status(404).json({ success: false, error: 'User not found' });
+    res.json({
+      success: true,
+      ip: user.selfManagedIp || null,
+      status: user.selfManagedIp ? 'Authorized' : 'Not Registered',
+      registeredAt: user.selfManagedIpRegisteredAt || null,
+      updatedAt: user.selfManagedIpUpdatedAt || null,
+    });
+  } catch (error) {
+    console.error('[Sending IP] Failed to load user registration:', error);
+    res.status(500).json({ success: false, error: 'Unable to load sending IP registration' });
+  }
 });
 
 router.put('/sending-ip', authenticateToken, requireUser, async (req, res) => {
-  const ip = normalizeIp(req.body.ip);
-  if (!validIp(ip)) return res.status(400).json({ success: false, error: 'Enter a valid IPv4 or IPv6 address' });
+  try {
+    const ip = normalizeIp(req.body?.ip);
+    const detectedIp = normalizeIp(req.headers['x-user-public-ip']);
+    if (!isPublicIp(ip)) {
+      return res.status(400).json({ success: false, error: 'Enter a valid public IPv4 or IPv6 address' });
+    }
+    if (!isPublicIp(detectedIp) || detectedIp !== ip) {
+      return res.status(400).json({ success: false, error: 'The registered IP must match your detected public IP' });
+    }
 
-  const user = await User.findById(req.user._id);
-  const previousIp = normalizeIp(user.selfManagedIp);
-  if (previousIp && previousIp !== ip) {
-    user.authorizedIps = (user.authorizedIps || []).filter(item =>
-      !(normalizeIp(item.ip) === previousIp && item.addedBy === 'user-self-service')
-    );
-  }
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ success: false, error: 'User not found' });
 
-  if (ip !== previousIp) {
-    user.selfManagedIpHistory = user.selfManagedIpHistory || [];
-    user.selfManagedIpHistory.push({
-      oldIp: previousIp || null,
-      newIp: ip,
-      changedAt: new Date(),
-    });
-  }
+    registerSelfManagedIp(user, ip);
+    await user.save();
 
-  const alreadyAuthorized = (user.authorizedIps || []).some(item => normalizeIp(item.ip) === ip);
-  if (!alreadyAuthorized) {
-    user.authorizedIps = user.authorizedIps || [];
-    user.authorizedIps.push({
+    res.json({
+      success: true,
       ip,
-      addedBy: 'user-self-service',
-      addedAt: new Date(),
-      autoAdded: false,
-      status: 'approved',
+      status: 'Authorized',
+      registeredAt: user.selfManagedIpRegisteredAt,
+      updatedAt: user.selfManagedIpUpdatedAt,
     });
+  } catch (error) {
+    console.error('[Sending IP] Failed to register public IP:', error);
+    res.status(500).json({ success: false, error: 'Unable to register sending IP' });
   }
-
-  if (!previousIp) user.selfManagedIpRegisteredAt = new Date();
-  user.selfManagedIp = ip;
-  user.selfManagedIpUpdatedAt = new Date();
-  await user.save();
-
-  res.json({
-    success: true,
-    ip,
-    status: 'Authorized',
-    registeredAt: user.selfManagedIpRegisteredAt,
-    updatedAt: user.selfManagedIpUpdatedAt,
-  });
 });
 
 module.exports = router;

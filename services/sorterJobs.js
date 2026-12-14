@@ -1,0 +1,206 @@
+const SorterJob = require('../models/SorterJob.js');
+const SorterResult = require('../models/SorterResult.js');
+const SorterCache = require('../models/SorterCache.js');
+const { DEFINITION_VERSION, lookupDomainMx } = require('./emailSorter.js');
+
+const activeJobs = new Set();
+const BATCH_SIZE = 40;
+const DNS_CONCURRENCY = 5;
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+async function reconcileJobProgress(job) {
+  const grouped = await SorterResult.aggregate([
+    { $match: { jobId: job._id } },
+    {
+      $group: {
+        _id: { status: '$status', provider: '$provider', dnsStatus: '$dnsStatus' },
+        count: { $sum: 1 },
+      },
+    },
+  ]);
+  const progress = { processed: 0, classified: 0, unidentified: 0, invalid: 0, failedLookups: 0, providerCounts: {} };
+  for (const group of grouped) {
+    const status = group._id.status;
+    const count = group.count;
+    if (status !== 'Pending') progress.processed += count;
+    if (status === 'Classified' && group._id.provider) {
+      progress.classified += count;
+      progress.providerCounts[group._id.provider] = (progress.providerCounts[group._id.provider] || 0) + count;
+    } else if (status === 'Invalid') {
+      progress.invalid += count;
+    } else if (status !== 'Pending') {
+      progress.unidentified += count;
+      if (['DNS Error', 'Temporary DNS Failure'].includes(group._id.dnsStatus)) {
+        progress.failedLookups += count;
+      }
+    }
+  }
+  await SorterJob.updateOne({ _id: job._id, status: 'Processing' }, { $set: progress });
+}
+
+async function lookupDomains(userId, domains) {
+  const found = new Map();
+  const cachedEntries = await SorterCache.find({
+    userId,
+    domain: { $in: domains },
+    expiresAt: { $gt: new Date() },
+    definitionVersion: DEFINITION_VERSION,
+  }).lean();
+  for (const cached of cachedEntries) found.set(cached.domain, cached);
+  const uncached = domains.filter((domain) => !found.has(domain));
+
+  for (let index = 0; index < uncached.length; index += DNS_CONCURRENCY) {
+    const batch = uncached.slice(index, index + DNS_CONCURRENCY);
+    const outcomes = await Promise.all(batch.map(async (domain) => {
+      let outcome = await lookupDomainMx(domain);
+      if (outcome.dnsStatus === 'Temporary DNS Failure') {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        outcome = await lookupDomainMx(domain);
+      }
+      return outcome;
+    }));
+    await Promise.all(outcomes.map(async (outcome) => {
+      const cacheEntry = {
+        userId,
+        domain: outcome.domain,
+        provider: outcome.provider,
+        providerCategory: outcome.providerCategory,
+        confidence: outcome.confidence,
+        mxRecords: outcome.mxRecords,
+        dnsStatus: outcome.dnsStatus,
+        evidence: outcome.evidence,
+        checkedAt: new Date(),
+        expiresAt: new Date(Date.now() + CACHE_TTL_MS),
+        definitionVersion: DEFINITION_VERSION,
+      };
+      if (!['Temporary DNS Failure', 'DNS Error'].includes(outcome.dnsStatus)) {
+        try {
+          await SorterCache.findOneAndUpdate(
+            { userId, domain: outcome.domain },
+            { $set: cacheEntry },
+            { upsert: true, new: true, setDefaultsOnInsert: true },
+          );
+        } catch (error) {
+          if (error.code !== 11000) throw error;
+          await SorterCache.updateOne({ userId, domain: outcome.domain }, { $set: cacheEntry });
+        }
+      }
+      found.set(outcome.domain, cacheEntry);
+    }));
+  }
+  return found;
+}
+
+async function runSorterJob(jobId) {
+  const jobKey = String(jobId);
+  if (activeJobs.has(jobKey)) return;
+  activeJobs.add(jobKey);
+  try {
+    const initialJob = await SorterJob.findById(jobId);
+    if (initialJob?.status === 'Processing') await reconcileJobProgress(initialJob);
+    while (true) {
+      const job = await SorterJob.findById(jobId);
+      if (!job) return;
+      if (job.status === 'Cancellation Requested') {
+        await SorterJob.updateOne({ _id: jobId, status: 'Cancellation Requested' }, { $set: { status: 'Cancelled' } });
+        return;
+      }
+      if (job.status === 'Pause Requested') {
+        await SorterJob.updateOne({ _id: jobId, status: 'Pause Requested' }, { $set: { status: 'Paused' } });
+        return;
+      }
+      if (job.status !== 'Processing') return;
+
+      const records = await SorterResult.find({ jobId, status: 'Pending' }).sort({ _id: 1 }).limit(BATCH_SIZE).lean();
+      if (!records.length) {
+        const status = job.processed >= job.total ? 'Completed' : (job.processed ? 'Partially Completed' : 'Failed');
+        await SorterJob.updateOne(
+          { _id: jobId, status: 'Processing' },
+          { $set: { status, ...(status === 'Failed' ? { error: 'Some imported records were not available to process.' } : {}) } },
+        );
+        return;
+      }
+
+      const domains = [...new Set(records.map((record) => record.domain).filter(Boolean))];
+      const domainResults = await lookupDomains(job.userId, domains);
+      const operations = records.map((record) => {
+        if (!record.domain) {
+          return {
+            updateOne: {
+              filter: { _id: record._id, status: 'Pending' },
+              update: { $set: { status: 'Invalid', dnsStatus: 'Invalid Address', confidence: 'Unknown', evidence: 'The imported value is not a valid email address.' } },
+            },
+          };
+        }
+        const result = domainResults.get(record.domain);
+        const isInvalid = result?.dnsStatus === 'Invalid Domain' || result?.dnsStatus === 'Null MX';
+        return {
+          updateOne: {
+            filter: { _id: record._id, status: 'Pending' },
+            update: {
+              $set: {
+                status: result?.provider ? 'Classified' : isInvalid ? 'Invalid' : 'Unknown',
+                provider: result?.provider || null,
+                providerCategory: result?.providerCategory || null,
+                confidence: result?.confidence || 'Unknown',
+                mxRecords: result?.mxRecords || [],
+                dnsStatus: result?.dnsStatus || 'DNS Error',
+                evidence: result?.evidence || 'No classification evidence is available.',
+              },
+            },
+          },
+        };
+      });
+      await SorterResult.bulkWrite(operations, { ordered: false });
+
+      const updatedRecords = await SorterResult.find({ _id: { $in: records.map((record) => record._id) } }).lean();
+      const delta = { classified: 0, unidentified: 0, invalid: 0, failedLookups: 0, providerCounts: { ...(job.providerCounts || {}) } };
+      for (const result of updatedRecords) {
+        if (result.status === 'Classified' && result.provider) {
+          delta.classified += 1;
+          delta.providerCounts[result.provider] = (delta.providerCounts[result.provider] || 0) + 1;
+        } else if (result.status === 'Invalid') {
+          delta.invalid += 1;
+        } else {
+          delta.unidentified += 1;
+          if (['DNS Error', 'Temporary DNS Failure'].includes(result.dnsStatus)) delta.failedLookups += 1;
+        }
+      }
+      await SorterJob.updateOne(
+        { _id: jobId, status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
+        {
+          $inc: {
+            processed: updatedRecords.length,
+            classified: delta.classified,
+            unidentified: delta.unidentified,
+            invalid: delta.invalid,
+            failedLookups: delta.failedLookups,
+          },
+          $set: { providerCounts: delta.providerCounts },
+        },
+      );
+    }
+  } catch (error) {
+    console.error('[Email Sorter] Job processing failed:', error);
+    await SorterJob.updateOne(
+      { _id: jobId, status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
+      { $set: { status: 'Failed', error: 'Sorter job failed while processing. Completed results remain saved.' } },
+    );
+  } finally {
+    activeJobs.delete(jobKey);
+  }
+}
+
+function startSorterJob(jobId) {
+  setImmediate(() => runSorterJob(jobId));
+}
+
+async function recoverSorterJobs() {
+  const result = await SorterJob.updateMany(
+    { status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
+    { $set: { status: 'Paused', error: 'Interrupted by application restart; resume to continue.' } },
+  );
+  return result.modifiedCount || 0;
+}
+
+module.exports = { recoverSorterJobs, reconcileJobProgress, runSorterJob, startSorterJob };

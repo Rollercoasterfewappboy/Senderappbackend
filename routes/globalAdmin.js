@@ -3,15 +3,71 @@ const crypto = require('crypto')
 const jwt = require('jsonwebtoken')
 const fs = require('fs')
 const path = require('path')
+const mongoose = require('mongoose')
 const User = require('../models/User.js')
 const GlobalAdmin = require('../models/GlobalAdmin.js')
 const Note = require('../models/Note.js')
 const EmailLog = require('../models/EmailLog.js')
 const SmsLog = require('../models/SmsLog.js')
+const SorterLicense = require('../models/SorterLicense.js')
+const GlobalLicense = require('../models/GlobalLicense.js')
+const SendingJob = require('../models/SendingJob.js')
+const SorterJob = require('../models/SorterJob.js')
+const SorterResult = require('../models/SorterResult.js')
+const SorterCache = require('../models/SorterCache.js')
+const EmailVerificationJob = require('../models/EmailVerificationJob.js')
+const EmailVerificationResult = require('../models/EmailVerificationResult.js')
 const { getUploadsDirectory } = require('../utils/storagePaths.js')
 const { authenticateToken, requireGlobalAdmin, getHeaderIP } = require('../middleware/auth.js')
+const { cancelSendingJob } = require('../services/sendingJobs.js')
+const {
+  generateProductLicenseKey,
+  hashLicenseKey,
+  maskLicenseKey,
+  PRODUCT_ID,
+  VERIFIER_PRODUCT_ID,
+  SENDER_PRODUCT_ID,
+} = require('../services/sorterLicensing.js')
+const {
+  findActiveGlobalLicense,
+  generateGlobalLicenseKey,
+  hashGlobalLicenseKey,
+  maskGlobalLicenseKey,
+} = require('../services/globalLicensing.js')
+const LICENSE_PRODUCTS = [PRODUCT_ID, VERIFIER_PRODUCT_ID, SENDER_PRODUCT_ID]
 
 const router = express.Router()
+
+async function cancelUserSenderJobs(userId) {
+  if (!userId) return
+  const jobs = await SendingJob.find({
+    userId,
+    channel: { $in: ['email', 'sms'] },
+    status: { $nin: ['Completed', 'Failed', 'Cancelled', 'Partially Cancelled'] },
+  }).select('_id')
+  await Promise.all(jobs.map(async (job) => {
+    try {
+      await cancelSendingJob(job._id)
+    } catch (error) {
+      console.error(`[Sender License] Failed to stop sending job ${job._id} after revocation:`, error)
+    }
+  }))
+}
+
+async function cancelSenderJobsIfNoEntitlement(userId) {
+  if (!userId) return
+  const [activeLicense, activeGlobalLicense] = await Promise.all([
+    SorterLicense.exists({
+      product: SENDER_PRODUCT_ID,
+      redeemedBy: userId,
+      status: 'Redeemed',
+      entitlementActive: true,
+      $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }],
+    }),
+    findActiveGlobalLicense(userId),
+  ])
+  if (!activeLicense && !activeGlobalLicense) await cancelUserSenderJobs(userId)
+}
 
 // Helper: generate random email/password
 const generateCredentials = () => {
@@ -415,6 +471,7 @@ router.put('/users/:id/disable', authenticateToken, requireGlobalAdmin, async (r
     if (!user || user.isDeleted) return res.status(404).json({ success: false, message: 'User not found' })
     user.isActive = false
     await user.save()
+    await cancelUserSenderJobs(user._id)
     return res.json({ success: true, message: 'User disabled', user: { id: user._id, isActive: user.isActive } })
   } catch (err) {
     console.error('disable user error:', err)
@@ -465,6 +522,7 @@ router.put('/users/:id/toggle', authenticateToken, requireGlobalAdmin, async (re
     if (!user || user.isDeleted) return res.status(404).json({ success: false, message: 'User not found' })
     user.isActive = !user.isActive
     await user.save()
+    if (!user.isActive) await cancelUserSenderJobs(user._id)
     return res.json({ success: true, message: `User ${user.isActive ? 'enabled' : 'disabled'}`, user: { id: user._id, isActive: user.isActive } })
   } catch (err) {
     console.error('toggle user error:', err)
@@ -484,8 +542,28 @@ router.delete('/users/:id', authenticateToken, requireGlobalAdmin, async (req, r
     deletions.push(Note.deleteMany({ userId }))
     deletions.push(EmailLog.deleteMany({ userId }))
     deletions.push(SmsLog.deleteMany({ userId }))
+    deletions.push(SorterResult.deleteMany({ userId }))
+    deletions.push(SorterJob.deleteMany({ userId }))
+    deletions.push(SorterCache.deleteMany({ userId }))
+    deletions.push(EmailVerificationJob.deleteMany({ userId }))
+    deletions.push(EmailVerificationResult.deleteMany({ userId }))
+    deletions.push(SorterLicense.updateMany(
+      { product: { $in: LICENSE_PRODUCTS }, $or: [{ redeemedBy: userId }, { assignedTo: userId }] },
+      {
+        $set: { status: 'Revoked', entitlementActive: false },
+        $push: { history: { action: 'Revoked because associated user account was deleted', actor: req.globalAdmin?.email || 'global-admin' } },
+      },
+    ))
+    deletions.push(GlobalLicense.updateMany(
+      { $or: [{ redeemedBy: userId }, { assignedTo: userId }], status: { $ne: 'Deleted' } },
+      {
+        $set: { status: 'Revoked', entitlementActive: false, revokedAt: new Date() },
+        $push: { history: { action: 'Revoked because associated user account was deleted', actor: req.globalAdmin?.email || 'global-admin' } },
+      },
+    ))
 
     await Promise.all(deletions)
+    await cancelUserSenderJobs(userId)
 
     // Remove any uploaded files for the user (uploads/users/<userId> and uploads/<userId>)
     try {
@@ -527,6 +605,432 @@ router.get('/profile', authenticateToken, requireGlobalAdmin, async (req, res) =
   } catch (err) {
     console.error('Global admin profile error:', err)
     return res.status(500).json({ success: false, message: 'Unable to fetch profile' })
+  }
+})
+
+router.get('/sorter-licenses', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const licenses = await SorterLicense.find({ product: { $in: LICENSE_PRODUCTS } })
+      .select('-keyHash')
+      .populate('redeemedBy', 'firstName lastName email')
+      .populate('assignedTo', 'firstName lastName email')
+      .sort({ createdAt: -1 })
+      .limit(500)
+      .lean()
+    return res.json({ success: true, licenses })
+  } catch (error) {
+    console.error('list sorter licenses error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to load sorter licenses' })
+  }
+})
+
+router.post('/sorter-licenses', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const requestedProduct = req.body?.product
+    if (requestedProduct && !LICENSE_PRODUCTS.includes(requestedProduct)) {
+      return res.status(400).json({ success: false, message: 'Unsupported license product' })
+    }
+    const product = requestedProduct || PRODUCT_ID
+    if (req.body?.expiresAt) {
+      return res.status(400).json({ success: false, message: 'Product licenses are lifetime licenses and do not accept an expiry date' })
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(req.body?.assignedTo)) {
+      return res.status(400).json({ success: false, message: 'Select a registered user for this license' })
+    }
+    const customer = await User.findOne({
+      _id: req.body.assignedTo,
+      isDeleted: false,
+      isActive: true,
+    }).select('_id')
+    if (!customer) return res.status(404).json({ success: false, message: 'Assigned customer not found or inactive' })
+
+    const rawKey = generateProductLicenseKey(product)
+    const license = await SorterLicense.create({
+      product,
+      keyHash: hashLicenseKey(rawKey),
+      keyId: crypto.randomUUID(),
+      maskedKey: maskLicenseKey(rawKey),
+      status: 'Generated',
+      createdBy: req.globalAdmin?.email || 'global-admin',
+      assignedTo: customer._id,
+      expiresAt: null,
+      history: [
+        { action: 'Generated', actor: req.globalAdmin?.email || 'global-admin' },
+        { action: 'Assigned', actor: req.globalAdmin?.email || 'global-admin' },
+      ],
+    })
+    return res.status(201).json({
+      success: true,
+      key: rawKey,
+      license: {
+        _id: license._id,
+        keyId: license.keyId,
+        maskedKey: license.maskedKey,
+        product: license.product,
+        status: license.status,
+        createdAt: license.createdAt,
+        createdBy: license.createdBy,
+        assignedTo: license.assignedTo,
+        expiresAt: license.expiresAt,
+      },
+    })
+  } catch (error) {
+    console.error('generate sorter license error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to generate sorter license key' })
+  }
+})
+
+router.put('/sorter-licenses/:id/assign', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.body?.assignedTo)) {
+      return res.status(400).json({ success: false, message: 'Select a registered user for this license' })
+    }
+    const customer = await User.findOne({
+      _id: req.body.assignedTo,
+      isDeleted: false,
+      isActive: true,
+    }).select('_id')
+    if (!customer) return res.status(404).json({ success: false, message: 'Assigned customer not found or inactive' })
+
+    const license = await SorterLicense.findOneAndUpdate(
+      {
+      _id: req.params.id,
+      product: { $in: LICENSE_PRODUCTS },
+      status: { $in: ['Generated', 'Active', 'Disabled'] },
+      redemptionStatus: 'Unredeemed',
+      },
+      {
+        $set: { assignedTo: customer._id },
+        $push: { history: { action: 'Assigned', actor: req.globalAdmin?.email || 'global-admin' } },
+      },
+      { new: true },
+    ).populate('assignedTo', 'firstName lastName email')
+    if (!license) return res.status(409).json({ success: false, message: 'Only unused licenses can be assigned or reassigned' })
+    return res.json({ success: true, license })
+  } catch (error) {
+    console.error('assign product license error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to assign product license' })
+  }
+})
+
+router.put('/sorter-licenses/:id/activate', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const license = await SorterLicense.findOne({ _id: req.params.id, product: { $in: LICENSE_PRODUCTS } })
+    if (!license) return res.status(404).json({ success: false, message: 'Sorter license not found' })
+    if (!['Generated', 'Disabled'].includes(license.status) || license.redemptionStatus !== 'Unredeemed') {
+      return res.status(409).json({ success: false, message: 'Only unused generated or disabled keys can be activated' })
+    }
+    if (license.expiresAt && license.expiresAt <= new Date()) {
+      license.status = 'Expired'
+      license.history.push({ action: 'Expired', actor: req.globalAdmin?.email || 'global-admin' })
+      await license.save()
+      return res.status(409).json({ success: false, message: 'Expired keys cannot be activated' })
+    }
+    license.status = 'Active'
+    license.entitlementActive = false
+    license.history.push({ action: 'Activated', actor: req.globalAdmin?.email || 'global-admin' })
+    await license.save()
+    return res.json({
+      success: true,
+      license: {
+        _id: license._id,
+        keyId: license.keyId,
+        maskedKey: license.maskedKey,
+        product: license.product,
+        status: license.status,
+        redemptionStatus: license.redemptionStatus,
+        entitlementActive: license.entitlementActive,
+        expiresAt: license.expiresAt,
+        updatedAt: license.updatedAt,
+      },
+    })
+  } catch (error) {
+    console.error('activate sorter license error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to activate sorter license' })
+  }
+})
+
+router.put('/sorter-licenses/:id/disable', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const license = await SorterLicense.findOneAndUpdate(
+      { _id: req.params.id, product: { $in: LICENSE_PRODUCTS }, status: { $nin: ['Deleted', 'Revoked', 'Expired'] } },
+      {
+        $set: { status: 'Disabled', entitlementActive: false },
+        $push: { history: { action: 'Disabled', actor: req.globalAdmin?.email || 'global-admin' } },
+      },
+      { new: true },
+    ).select('-keyHash')
+    if (!license) return res.status(404).json({ success: false, message: 'Eligible sorter license not found' })
+    if (license.product === SENDER_PRODUCT_ID) await cancelSenderJobsIfNoEntitlement(license.redeemedBy)
+    return res.json({ success: true, license })
+  } catch (error) {
+    console.error('disable sorter license error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to disable sorter license' })
+  }
+})
+
+router.put('/sorter-licenses/:id/revoke', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const license = await SorterLicense.findOneAndUpdate(
+      { _id: req.params.id, product: { $in: LICENSE_PRODUCTS }, status: { $nin: ['Deleted', 'Revoked', 'Expired'] } },
+      {
+        $set: { status: 'Revoked', entitlementActive: false },
+        $push: { history: { action: 'Revoked', actor: req.globalAdmin?.email || 'global-admin' } },
+      },
+      { new: true },
+    ).select('-keyHash')
+    if (!license) return res.status(404).json({ success: false, message: 'Revocable product license not found' })
+    if (license.product === SENDER_PRODUCT_ID) await cancelSenderJobsIfNoEntitlement(license.redeemedBy)
+    return res.json({ success: true, license })
+  } catch (error) {
+    console.error('revoke product license error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to revoke product license' })
+  }
+})
+
+router.delete('/sorter-licenses/:id', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const license = await SorterLicense.findOneAndUpdate(
+      { _id: req.params.id, product: { $in: LICENSE_PRODUCTS }, status: { $ne: 'Deleted' } },
+      {
+        $set: { status: 'Deleted', entitlementActive: false, deletedAt: new Date() },
+        $push: { history: { action: 'Deleted', actor: req.globalAdmin?.email || 'global-admin' } },
+      },
+      { new: true },
+    ).select('-keyHash')
+    if (!license) return res.status(404).json({ success: false, message: 'Sorter license not found' })
+    if (license.product === SENDER_PRODUCT_ID) await cancelSenderJobsIfNoEntitlement(license.redeemedBy)
+    return res.json({ success: true, license })
+  } catch (error) {
+    console.error('delete sorter license error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to delete sorter license' })
+  }
+})
+
+router.get('/global-licenses', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const licenses = await GlobalLicense.find({})
+      .select('-keyHash')
+      .populate('assignedTo', 'firstName lastName email')
+      .populate('redeemedBy', 'firstName lastName email')
+      .sort({ createdAt: -1 })
+      .limit(500)
+      .lean()
+    return res.json({ success: true, licenses })
+  } catch (error) {
+    console.error('list Global Licenses error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to load Global Licenses' })
+  }
+})
+
+router.post('/global-licenses', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.body?.assignedTo)) {
+      return res.status(400).json({ success: false, message: 'Select a registered user for this Global License' })
+    }
+    const customer = await User.findOne({
+      _id: req.body.assignedTo,
+      isDeleted: false,
+      isActive: true,
+    }).select('_id')
+    if (!customer) return res.status(404).json({ success: false, message: 'Assigned customer not found or inactive' })
+
+    const rawKey = generateGlobalLicenseKey()
+    const license = await GlobalLicense.create({
+      keyHash: hashGlobalLicenseKey(rawKey),
+      keyId: crypto.randomUUID(),
+      maskedKey: maskGlobalLicenseKey(rawKey),
+      status: 'Generated',
+      createdBy: req.globalAdmin?.email || 'global-admin',
+      assignedTo: customer._id,
+      history: [
+        { action: 'Generated', actor: req.globalAdmin?.email || 'global-admin' },
+        { action: 'Assigned', actor: req.globalAdmin?.email || 'global-admin' },
+      ],
+    })
+    return res.status(201).json({
+      success: true,
+      key: rawKey,
+      license: {
+        _id: license._id,
+        keyId: license.keyId,
+        maskedKey: license.maskedKey,
+        status: license.status,
+        redemptionStatus: license.redemptionStatus,
+        entitlementActive: license.entitlementActive,
+        createdAt: license.createdAt,
+        createdBy: license.createdBy,
+        assignedTo: license.assignedTo,
+      },
+    })
+  } catch (error) {
+    console.error('generate Global License error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to generate Global License key' })
+  }
+})
+
+router.put('/global-licenses/:id/assign', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.body?.assignedTo)) {
+      return res.status(400).json({ success: false, message: 'Select a registered user for this Global License' })
+    }
+    const customer = await User.findOne({
+      _id: req.body.assignedTo,
+      isDeleted: false,
+      isActive: true,
+    }).select('_id')
+    if (!customer) return res.status(404).json({ success: false, message: 'Assigned customer not found or inactive' })
+
+    const license = await GlobalLicense.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        status: { $in: ['Generated', 'Active', 'Disabled'] },
+        redemptionStatus: 'Unredeemed',
+      },
+      {
+        $set: { assignedTo: customer._id },
+        $push: { history: { action: 'Assigned', actor: req.globalAdmin?.email || 'global-admin' } },
+      },
+      { new: true },
+    ).select('-keyHash').populate('assignedTo', 'firstName lastName email')
+    if (!license) return res.status(409).json({ success: false, message: 'Only unused Global Licenses can be assigned or reassigned' })
+    return res.json({ success: true, license })
+  } catch (error) {
+    console.error('assign Global License error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to assign Global License' })
+  }
+})
+
+router.put('/global-licenses/:id/activate', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const license = await GlobalLicense.findOne({
+      _id: req.params.id,
+      status: { $in: ['Generated', 'Disabled'] },
+      redemptionStatus: 'Unredeemed',
+    })
+    if (!license) return res.status(409).json({ success: false, message: 'Only unused generated Global License keys can be activated' })
+    license.status = 'Active'
+    license.statusBeforeDisable = null
+    license.entitlementActive = false
+    license.history.push({ action: 'Activated', actor: req.globalAdmin?.email || 'global-admin' })
+    await license.save()
+    return res.json({ success: true, license: license.toObject({ transform: (_doc, value) => { delete value.keyHash; return value } }) })
+  } catch (error) {
+    console.error('activate Global License error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to activate Global License' })
+  }
+})
+
+router.put('/global-licenses/:id/disable', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const license = await GlobalLicense.findOne({
+      _id: req.params.id,
+      status: { $nin: ['Deleted', 'Revoked', 'Disabled'] },
+    })
+    if (!license) return res.status(404).json({ success: false, message: 'Eligible Global License not found' })
+    license.statusBeforeDisable = license.status
+    license.status = 'Disabled'
+    license.entitlementActive = false
+    license.history.push({ action: 'Disabled', actor: req.globalAdmin?.email || 'global-admin' })
+    await license.save()
+    if (license.redeemedBy) await cancelSenderJobsIfNoEntitlement(license.redeemedBy)
+    return res.json({ success: true, license: license.toObject({ transform: (_doc, value) => { delete value.keyHash; return value } }) })
+  } catch (error) {
+    console.error('disable Global License error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to disable Global License' })
+  }
+})
+
+router.put('/global-licenses/:id/reactivate', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const license = await GlobalLicense.findOne({ _id: req.params.id, status: 'Disabled' })
+    if (!license) return res.status(404).json({ success: false, message: 'Disabled Global License not found' })
+    const restoredStatus = license.statusBeforeDisable || (license.redemptionStatus === 'Redeemed' ? 'Redeemed' : 'Active')
+    license.status = restoredStatus
+    license.statusBeforeDisable = null
+    license.entitlementActive = Boolean(
+      restoredStatus === 'Redeemed'
+      && license.redemptionStatus === 'Redeemed'
+      && String(license.redeemedBy) === String(license.assignedTo),
+    )
+    license.history.push({ action: 'Reactivated', actor: req.globalAdmin?.email || 'global-admin' })
+    await license.save()
+    return res.json({ success: true, license: license.toObject({ transform: (_doc, value) => { delete value.keyHash; return value } }) })
+  } catch (error) {
+    console.error('reactivate Global License error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to reactivate Global License' })
+  }
+})
+
+router.put('/global-licenses/:id/revoke', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const license = await GlobalLicense.findOne({
+      _id: req.params.id,
+      status: { $nin: ['Deleted', 'Revoked'] },
+    })
+    if (!license) return res.status(404).json({ success: false, message: 'Revocable Global License not found' })
+    license.status = 'Revoked'
+    license.statusBeforeDisable = null
+    license.entitlementActive = false
+    license.revokedAt = new Date()
+    license.history.push({ action: 'Revoked', actor: req.globalAdmin?.email || 'global-admin' })
+    await license.save()
+    if (license.redeemedBy) await cancelSenderJobsIfNoEntitlement(license.redeemedBy)
+    return res.json({ success: true, license: license.toObject({ transform: (_doc, value) => { delete value.keyHash; return value } }) })
+  } catch (error) {
+    console.error('revoke Global License error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to revoke Global License' })
+  }
+})
+
+router.delete('/global-licenses/:id', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const license = await GlobalLicense.findOne({ _id: req.params.id, status: { $ne: 'Deleted' } })
+    if (!license) return res.status(404).json({ success: false, message: 'Global License not found' })
+    license.status = 'Deleted'
+    license.statusBeforeDisable = null
+    license.entitlementActive = false
+    license.deletedAt = new Date()
+    license.history.push({ action: 'Deleted', actor: req.globalAdmin?.email || 'global-admin' })
+    await license.save()
+    if (license.redeemedBy) await cancelSenderJobsIfNoEntitlement(license.redeemedBy)
+    return res.json({ success: true, license: license.toObject({ transform: (_doc, value) => { delete value.keyHash; return value } }) })
+  } catch (error) {
+    console.error('delete Global License error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to delete Global License' })
+  }
+})
+
+router.put('/global-licenses/:id/regenerate', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const license = await GlobalLicense.findOne({ _id: req.params.id, status: { $ne: 'Deleted' } })
+    if (!license) return res.status(404).json({ success: false, message: 'Global License not found' })
+
+    const previousOwner = license.redeemedBy
+    const rawKey = generateGlobalLicenseKey()
+    license.keyHash = hashGlobalLicenseKey(rawKey)
+    license.keyId = crypto.randomUUID()
+    license.maskedKey = maskGlobalLicenseKey(rawKey)
+    license.status = 'Active'
+    license.statusBeforeDisable = null
+    license.redemptionStatus = 'Unredeemed'
+    license.entitlementActive = false
+    license.redeemedBy = null
+    license.redeemedAt = null
+    license.revokedAt = null
+    license.deletedAt = null
+    license.history.push({ action: 'Key regenerated; previous key invalidated', actor: req.globalAdmin?.email || 'global-admin' })
+    await license.save()
+    if (previousOwner) await cancelSenderJobsIfNoEntitlement(previousOwner)
+    return res.json({
+      success: true,
+      key: rawKey,
+      license: license.toObject({ transform: (_doc, value) => { delete value.keyHash; return value } }),
+    })
+  } catch (error) {
+    console.error('regenerate Global License error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to regenerate Global License key' })
   }
 })
 

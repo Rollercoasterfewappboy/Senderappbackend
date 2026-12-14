@@ -1,48 +1,19 @@
 const jwt = require('jsonwebtoken')
 const User = require('../models/User.js')
 const GlobalAdmin = require('../models/GlobalAdmin.js')
+const { normalizeIp, isPublicIp } = require('../utils/ipAddress.js')
 
-const normalizeIpRaw = (ip) => {
-  if (!ip) return ''
-  let value = String(ip).trim().toLowerCase()
-
-  if (value === '::1' || value === '::ffff:127.0.0.1') {
-    return '127.0.0.1'
-  }
-
-  if (value.startsWith('::ffff:')) {
-    return value.replace('::ffff:', '')
-  }
-
-  return value
-}
-
+const normalizeIpRaw = normalizeIp
 const isPrivateIP = (ip) => {
   if (!ip) return true
   const value = String(ip).trim().toLowerCase()
-  // Check for private/loopback IPs
   return (
     value === '127.0.0.1' ||
     value === '::1' ||
     value === '::ffff:127.0.0.1' ||
     value.startsWith('192.168.') ||
     value.startsWith('10.') ||
-    value.startsWith('172.16.') ||
-    value.startsWith('172.17.') ||
-    value.startsWith('172.18.') ||
-    value.startsWith('172.19.') ||
-    value.startsWith('172.20.') ||
-    value.startsWith('172.21.') ||
-    value.startsWith('172.22.') ||
-    value.startsWith('172.23.') ||
-    value.startsWith('172.24.') ||
-    value.startsWith('172.25.') ||
-    value.startsWith('172.26.') ||
-    value.startsWith('172.27.') ||
-    value.startsWith('172.28.') ||
-    value.startsWith('172.29.') ||
-    value.startsWith('172.30.') ||
-    value.startsWith('172.31.')
+    /^172\.(1[6-9]|2\d|3[01])\./.test(value)
   )
 }
 
@@ -259,70 +230,40 @@ const requireAuthorizedIp = async (req, res, next) => {
     return res.status(403).json({ message: 'User access required' })
   }
 
-  const requestIPs = parseProxyIps(req)
+  const requestIp = normalizeIpRaw(req.headers['x-user-public-ip'])
   const allowedIPs = (req.user.authorizedIps || []).map((item) => normalizeIpRaw(item.ip))
+  const selfManagedIp = normalizeIpRaw(req.user.selfManagedIp)
 
-  // ❌ REMOVED: No development bypass - strict IP validation for all environments
-  // All IPs (including localhost) must be manually authorized by global admin
-
-  console.log("[IP Validation] User:", req.user.email)
-  console.log("[IP Validation] Request Headers:", {
-    'x-forwarded-for': req.headers['x-forwarded-for'],
-    'x-real-ip': req.headers['x-real-ip'],
-    'cf-connecting-ip': req.headers['cf-connecting-ip'],
-    'socket.remoteAddress': req.socket?.remoteAddress,
-    'req.ip': req.ip
-  })
-  console.log("[IP Validation] Parsed Request IPs:", requestIPs)
-  console.log("[IP Validation] Allowed IPs:", allowedIPs)
-
-  if (requestIPs.length === 0) {
-    console.log("[IP Validation] ❌ DENIED: No IPs detected from any source")
+  if (!requestIp) {
     return res.status(403).json({ 
-      message: 'Access Denied – Unauthorized IP', 
-      error: 'Could not extract request IPs' 
+      message: 'Public IP required',
+      detectedIp: null,
+      authorizedIps: allowedIPs,
+      reason: 'Refresh your detected public IP in Sending Settings and try again.'
     })
   }
 
-  if (allowedIPs.length === 0) {
-    console.log("[IP Validation] ❌ DENIED: User has no authorized IPs configured. Request from IP: ${requestIPs[0]}")
+  if (!isPublicIp(requestIp)) {
     return res.status(403).json({ 
-      message: 'Access Denied – Unauthorized IP', 
-      error: 'No authorized IPs configured for this user. Contact admin to configure your public IP.'
-    })
-  }
-
-  // Extract the request IP - prefer public IPs, fallback to first detected
-  const publicIp = requestIPs.find((ip) => !isPrivateIP(ip))
-  const requestIp = publicIp || requestIPs[0]
-
-  // ❌ STRICT: NEVER allow private/localhost IPs to send
-  if (isPrivateIP(requestIp)) {
-    console.log(`[IP Validation] ❌ DENIED: Private/local IP ${requestIp} detected. Public IP required. Hint: Your detected local IP is ${requestIp}. Use your actual public IP configured in Global Admin.`)
-    return res.status(403).json({
-      message: 'Access Denied – Private IP Not Allowed',
+      message: 'Access Denied – Public IP Required',
       detectedIp: requestIp,
       isPrivate: true,
-      allowedIps: allowedIPs,
-      reason: 'Private/local IP (127.0.0.1 or 192.168.x.x) cannot send. Your actual public IP must be registered with Global Admin first.'
+      authorizedIps: allowedIPs,
+      reason: 'A valid public internet IP is required. Local, private, and reserved IP addresses cannot send.'
     })
   }
 
-  // ✅ Public IP: check strict match against authorized list
-  const isAuthorized = allowedIPs.includes(requestIp)
+  const isAuthorized = requestIp === selfManagedIp || allowedIPs.includes(requestIp)
 
   if (!isAuthorized) {
-    console.log(`[IP Validation] ❌ DENIED: Public IP ${requestIp} not in authorized list ${JSON.stringify(allowedIPs)}`)
     return res.status(403).json({
       message: 'Access Denied – Unauthorized IP',
       detectedIp: requestIp,
       authorizedIps: allowedIPs,
-      reason: `Current IP ${requestIp} not approved. Request Global Admin to authorize this IP.`
+      reason: 'Register this public IP in Sending Settings before sending.'
     })
   }
 
-  // ✅ SUCCESS: Public IP matches authorized list
-  console.log(`[IP Validation] ✅ ALLOWED: Public IP ${requestIp} is authorized`)
   next()
 }
 

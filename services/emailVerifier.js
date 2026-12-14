@@ -1,0 +1,320 @@
+const dns = require('node:dns').promises;
+const { lookupDomainMx, normalizeEmailAddress } = require('./emailSorter.js');
+
+const ROLE_PREFIXES = new Set([
+  'abuse', 'admin', 'billing', 'careers', 'contact', 'help', 'info', 'jobs',
+  'noc', 'office', 'postmaster', 'privacy', 'sales', 'security', 'service',
+  'support', 'team', 'webmaster',
+]);
+
+const DISPOSABLE_DOMAIN_VERSION = '2026-12-13.1';
+const DISPOSABLE_DOMAINS = new Set([
+  '10minutemail.com',
+  'burnermail.io',
+  'discard.email',
+  'disposablemail.com',
+  'dispostable.com',
+  'dropmail.me',
+  'emailfake.com',
+  'emailondeck.com',
+  'fakeinbox.com',
+  'getairmail.com',
+  'getnada.com',
+  'guerrillamail.com',
+  'guerrillamailblock.com',
+  'grr.la',
+  'inboxkitten.com',
+  'mailcatch.com',
+  'maildrop.cc',
+  'mailinator.com',
+  'mailnesia.com',
+  'mailnull.com',
+  'mailpoof.com',
+  'mintemail.com',
+  'mohmal.com',
+  'mytemp.email',
+  'sharklasers.com',
+  'spambox.us',
+  'spam4.me',
+  'tempmail.com',
+  'tempmailo.com',
+  'tempail.com',
+  'temp-mail.org',
+  'tempr.email',
+  'throwawaymail.com',
+  'trashmail.com',
+  'trashmail.me',
+  'trashmail.net',
+  'trashmail.org',
+  'yopmail.com',
+]);
+
+const DNS_TIMEOUT_MS = 4000;
+const DNS_CACHE_LIMIT = 5000;
+const DNS_CACHE = new Map();
+const SMTP_PORT_STATUS = {
+  25: 'Not Tested — active SMTP probing disabled',
+  465: 'Not Tested — active SMTP probing disabled',
+  587: 'Not Tested — active SMTP probing disabled',
+  2525: 'Not Tested — active SMTP probing disabled',
+};
+
+function isTemporaryDnsError(code) {
+  return ['EAI_AGAIN', 'ETIMEOUT', 'ETIMEDOUT', 'ECONNREFUSED', 'ESERVFAIL'].includes(code);
+}
+
+function withTimeout(promise, timeoutMs = DNS_TIMEOUT_MS) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Object.assign(new Error('DNS query timed out'), { code: 'ETIMEDOUT' })), timeoutMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+async function safeResolve(resolve) {
+  try {
+    const records = await withTimeout(Promise.resolve().then(resolve));
+    return { records, errorCode: null };
+  } catch (error) {
+    return { records: [], errorCode: error?.code || 'UNKNOWN' };
+  }
+}
+
+function cacheLifetimeMs(dnsRecords) {
+  const ttls = [...dnsRecords.a, ...dnsRecords.aaaa]
+    .map((record) => Number(record.ttl))
+    .filter((ttl) => Number.isFinite(ttl) && ttl > 0);
+  if (!ttls.length) return 60_000;
+  return Math.max(1000, Math.min(60_000, Math.min(...ttls) * 1000));
+}
+
+function rememberDomain(domain, outcome, ttlMs) {
+  if (DNS_CACHE.size >= DNS_CACHE_LIMIT) {
+    const now = Date.now();
+    for (const [key, entry] of DNS_CACHE) {
+      if (entry.expiresAt <= now) DNS_CACHE.delete(key);
+    }
+    while (DNS_CACHE.size >= DNS_CACHE_LIMIT) {
+      DNS_CACHE.delete(DNS_CACHE.keys().next().value);
+    }
+  }
+  DNS_CACHE.set(domain, { outcome, expiresAt: Date.now() + ttlMs });
+}
+
+async function resolveDomain(domain) {
+  const cached = DNS_CACHE.get(domain);
+  if (cached && cached.expiresAt > Date.now()) return cached.outcome;
+  if (cached) DNS_CACHE.delete(domain);
+
+  let mxOutcome = await lookupDomainMx(domain);
+  if (mxOutcome.dnsStatus === 'Temporary DNS Failure') {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    mxOutcome = await lookupDomainMx(domain);
+  }
+
+  const [a, aaaa, cname] = await Promise.all([
+    safeResolve(() => dns.resolve4(domain, { ttl: true })),
+    safeResolve(() => dns.resolve6(domain, { ttl: true })),
+    safeResolve(() => dns.resolveCname(domain)),
+  ]);
+  const dnsRecords = {
+    a: a.records,
+    aaaa: aaaa.records,
+    cname: cname.records,
+    mxTargets: [],
+  };
+  const mxTargetResolution = await Promise.all((mxOutcome.mxRecords || [])
+    .filter((record) => record.exchange)
+    .slice(0, 2)
+    .map(async (record) => {
+      const [ipv4, ipv6] = await Promise.all([
+        safeResolve(() => dns.resolve4(record.exchange, { ttl: true })),
+        safeResolve(() => dns.resolve6(record.exchange, { ttl: true })),
+      ]);
+      const addresses = [
+        ...ipv4.records.map((item) => typeof item === 'string' ? item : item.address),
+        ...ipv6.records.map((item) => typeof item === 'string' ? item : item.address),
+      ];
+      const targetErrors = [ipv4.errorCode, ipv6.errorCode].filter(Boolean);
+      const target = {
+        exchange: record.exchange,
+        status: addresses.length
+          ? 'Resolved'
+          : targetErrors.some(isTemporaryDnsError) ? 'Temporary DNS Failure'
+            : targetErrors.length ? 'Unresolved' : 'Unknown',
+        addresses,
+      };
+      dnsRecords.mxTargets.push(target);
+      return target;
+    }));
+
+  const hasDnsData = Boolean(
+    dnsRecords.a.length || dnsRecords.aaaa.length || dnsRecords.cname.length
+    || mxOutcome.mxRecords?.length || mxOutcome.dnsStatus === 'No MX Record',
+  );
+  const errorCodes = [a.errorCode, aaaa.errorCode, cname.errorCode].filter(Boolean);
+  const hasTemporaryFailure = errorCodes.some(isTemporaryDnsError);
+  const domainStatus = hasDnsData
+    ? 'Valid'
+    : mxOutcome.dnsStatus === 'Invalid Domain' && !hasTemporaryFailure
+      ? 'Invalid'
+      : 'Unknown';
+  const dnsStatus = hasDnsData
+    ? (hasTemporaryFailure ? 'Partial' : 'Resolved')
+    : mxOutcome.dnsStatus === 'Invalid Domain' && !hasTemporaryFailure
+      ? 'Invalid Domain'
+      : hasTemporaryFailure || mxOutcome.dnsStatus === 'Temporary DNS Failure'
+        ? 'Temporary DNS Failure'
+        : 'DNS Error';
+
+  const outcome = {
+    ...mxOutcome,
+    mxStatus: mxOutcome.dnsStatus,
+    domainStatus,
+    dnsStatus,
+    dnsRecords,
+    mxTargetResolution,
+    mailServerAvailability: mxTargetResolution.some((target) => target.status === 'Resolved')
+      ? 'DNS Target Resolved'
+      : mxTargetResolution.some((target) => target.status === 'Temporary DNS Failure')
+        ? 'DNS Target Resolution Inconclusive'
+        : mxOutcome.dnsStatus === 'Valid MX Found' ? 'DNS Target Unresolved' : 'Not Applicable',
+  };
+  if (!['Temporary DNS Failure', 'DNS Error'].includes(mxOutcome.dnsStatus)
+    && !['Temporary DNS Failure', 'DNS Error'].includes(dnsStatus)) {
+    rememberDomain(domain, outcome, cacheLifetimeMs(dnsRecords));
+  }
+  return outcome;
+}
+
+function isDisposableDomain(domain) {
+  const normalized = String(domain || '').toLowerCase();
+  for (const item of DISPOSABLE_DOMAINS) {
+    if (normalized === item || normalized.endsWith(`.${item}`)) return true;
+  }
+  return false;
+}
+
+function isRoleBasedAddress(email) {
+  const localPart = String(email || '').split('@')[0].toLowerCase().split('+')[0];
+  return ROLE_PREFIXES.has(localPart);
+}
+
+function classifyEmailAddress(value, mxOutcome) {
+  const parsed = normalizeEmailAddress(value);
+  const disposable = parsed.valid ? isDisposableDomain(parsed.domain) : false;
+  const roleBased = parsed.valid ? isRoleBasedAddress(parsed.email) : false;
+  const result = {
+    originalEmail: parsed.originalEmail,
+    email: parsed.email,
+    domain: parsed.domain,
+    provider: mxOutcome?.provider || null,
+    providerCategory: mxOutcome?.providerCategory || null,
+    status: 'Unknown',
+    syntaxStatus: parsed.valid ? 'Valid' : 'Invalid',
+    mailboxExistence: 'Unconfirmed',
+    domainStatus: 'Unknown',
+    dnsStatus: 'Not Checked',
+    mxStatus: 'Not Checked',
+    mxRecords: [],
+    dnsRecords: { a: [], aaaa: [], cname: [], mxTargets: [] },
+    mxTargetResolution: [],
+    mailServerAvailability: 'Not Probed',
+    smtpStatus: 'Not Tested — active SMTP probing disabled',
+    portStatus: { ...SMTP_PORT_STATUS },
+    disposableStatus: parsed.valid ? (disposable ? 'Known Disposable' : 'Not Identified') : 'Unknown',
+    disposableDatasetVersion: DISPOSABLE_DOMAIN_VERSION,
+    roleBased,
+    catchAllStatus: 'Not Determined — recipient probing disabled',
+    authorizedSendingIpUsed: false,
+    actualOutboundSourceIp: null,
+    verificationMethod: 'Syntax + passive DNS/MX',
+    reason: '',
+    confidence: 'None',
+    verifiedAt: new Date(),
+  };
+
+  if (!parsed.valid) {
+    result.status = 'Invalid';
+    result.reason = 'Malformed email address; syntax validation failed.';
+    result.confidence = 'High';
+    return result;
+  }
+
+  if (!mxOutcome) {
+    result.reason = 'Domain DNS verification could not be completed.';
+    return result;
+  }
+
+  const mxStatus = mxOutcome.mxStatus || mxOutcome.dnsStatus;
+  result.domainStatus = mxOutcome.domainStatus || (
+    mxStatus === 'Invalid Domain' ? 'Invalid'
+      : mxStatus === 'Valid MX Found' || mxStatus === 'Null MX' ? 'Valid'
+        : 'Unknown'
+  );
+  result.dnsStatus = mxOutcome.dnsStatus;
+  result.mxStatus = mxStatus;
+  result.mxRecords = mxOutcome.mxRecords || [];
+  result.dnsRecords = mxOutcome.dnsRecords || result.dnsRecords;
+  result.mxTargetResolution = mxOutcome.mxTargetResolution || [];
+  result.mailServerAvailability = mxOutcome.mailServerAvailability || 'Not Probed';
+
+  if (mxStatus === 'Invalid Domain') {
+    result.status = result.domainStatus === 'Invalid' ? 'Invalid' : 'Risky';
+    result.reason = result.domainStatus === 'Invalid'
+      ? 'DNS reports that the email domain does not exist.'
+      : 'DNS answers conflict: MX lookup says the domain is missing while other DNS records resolve.';
+    result.confidence = result.domainStatus === 'Invalid' ? 'High' : 'Low';
+    return result;
+  }
+  if (mxStatus === 'Null MX') {
+    result.status = 'Invalid';
+    result.domainStatus = 'Valid';
+    result.reason = 'The domain publishes Null MX and does not accept email.';
+    result.confidence = 'High';
+    return result;
+  }
+  if (mxStatus === 'Temporary DNS Failure' || mxStatus === 'DNS Error') {
+    result.reason = 'DNS lookup failed or was temporary; retry verification later.';
+    return result;
+  }
+
+  if (disposable || roleBased) {
+    result.status = 'Risky';
+    result.confidence = 'Medium';
+    result.reason = [
+      disposable ? `Domain appears on local disposable dataset ${DISPOSABLE_DOMAIN_VERSION}.` : '',
+      roleBased ? 'Address uses a role-based mailbox name.' : '',
+      'Mailbox existence remains unconfirmed.',
+    ].filter(Boolean).join(' ');
+    return result;
+  }
+  if (mxStatus === 'No MX Record') {
+    result.status = 'Risky';
+    result.confidence = 'Low';
+    result.reason = 'No MX record was returned; implicit mail routing and mailbox existence are unconfirmed.';
+    return result;
+  }
+  result.confidence = 'Low';
+  result.reason = 'Domain has MX records, but mailbox existence was not tested. No message or SMTP recipient probe was sent.';
+  return result;
+}
+
+async function lookupDomainMxWithRetry(domain) {
+  return resolveDomain(domain);
+}
+
+function clearDomainDnsCache() {
+  DNS_CACHE.clear();
+}
+
+module.exports = {
+  DISPOSABLE_DOMAIN_VERSION,
+  classifyEmailAddress,
+  clearDomainDnsCache,
+  isDisposableDomain,
+  isRoleBasedAddress,
+  lookupDomainMxWithRetry,
+};

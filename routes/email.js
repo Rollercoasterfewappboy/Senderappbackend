@@ -31,7 +31,7 @@ const { authenticateToken, requireUser, requireAuthorizedIp } = require('../midd
 const EmailProvider = require('../models/EmailProvider.js');
 const EmailLog = require('../models/EmailLog.js');
 const SmtpLog = require('../models/SmtpLog.js');
-const { sendEmailWithProvider, decodeHtmlEntities } = require('../utils/emailSenders.js');
+const { sendEmailWithProvider, decodeHtmlEntities, closeSmtpTransports } = require('../utils/emailSenders.js');
 const { createOperationController, createOperationRegistry } = require('../utils/operationController.js');
 // HTML-to-plain-text conversion is no longer performed by the backend.
 // import { htmlToPlainText } from '../utils/htmlSanitizer.js';
@@ -55,21 +55,28 @@ const { getAttachmentsDirectory } = require('../utils/storagePaths.js');
 const cloudinary = require('cloudinary');
 const crypto = require('crypto');
 const SendingJob = require('../models/SendingJob.js');
-const { startSendingJob } = require('../services/sendingJobs.js');
+const { startSendingJob, cancelSendingJob } = require('../services/sendingJobs.js');
+const { DEFAULT_SMTP_CONFIG, normalizeSmtpConfig } = require('../utils/smtpConfiguration.js');
+const {
+  SENDER_PRODUCT_ID,
+  requireProductEntitlement,
+} = require('../services/sorterLicensing.js');
 
 const router = express.Router();
 const operationRegistry = createOperationRegistry();
+const requireSenderLicense = requireProductEntitlement(SENDER_PRODUCT_ID, 'Sender License', 'SENDER_LICENSE_REQUIRED');
 
-const DEFAULT_SMTP_CONFIG = {
-  name: '',
-  enabled: true,
-  host: '',
-  port: '',
-  username: '',
-  password: '',
-  encryption: 'ssl',
-  requireAuth: true,
-};
+async function getEmailSendingSettingsSnapshot(userId) {
+  const provider = await EmailProvider.findOne({ userId });
+  if (!provider) return null;
+  if (provider.provider !== 'smtp') {
+    return { provider: provider.provider };
+  }
+  const configs = Array.isArray(provider.smtp) ? provider.smtp : (provider.smtp ? [provider.smtp] : []);
+  const enabled = configs.find(config => config.enabled !== false);
+  if (!enabled) return { provider: 'smtp', smtp: null };
+  return { provider: 'smtp', smtp: normalizeSmtpConfig(enabled) };
+}
 
 // Configure Cloudinary from env
 cloudinary.v2.config({
@@ -314,22 +321,21 @@ router.post('/settings', authenticateToken, requireUser, async (req, res) => {
 
     // Normalize SMTP config to array (supports legacy object format)
     if (provider === 'smtp') {
-      if (Array.isArray(smtp)) {
-        doc.smtp = smtp.map((cfg) => ({
-          ...DEFAULT_SMTP_CONFIG,
-          ...cfg,
-          enabled: cfg.enabled !== false,
-          port: cfg.port ? String(cfg.port) : '',
-        }));
-      } else if (smtp && typeof smtp === 'object') {
-        doc.smtp = [{
-          ...DEFAULT_SMTP_CONFIG,
-          ...smtp,
-          enabled: smtp.enabled !== false,
-          port: smtp.port ? String(smtp.port) : '',
-        }];
-      } else {
-        doc.smtp = [];
+      const currentSmtp = Array.isArray(doc.smtp) ? doc.smtp : [];
+      const currentById = new Map(currentSmtp.map((config) => [String(config._id), config]));
+      const suppliedConfigs = Array.isArray(smtp) ? smtp : smtp && typeof smtp === 'object' ? [smtp] : [];
+      try {
+        doc.smtp = suppliedConfigs.map((config) => {
+          const normalized = normalizeSmtpConfig(config);
+          const previous = config._id ? currentById.get(String(config._id)) : null;
+          return {
+            ...DEFAULT_SMTP_CONFIG,
+            ...normalized,
+            ...(previous ? { lastSubmissionAt: previous.lastSubmissionAt } : {}),
+          };
+        });
+      } catch (validationError) {
+        return res.status(400).json({ success: false, message: validationError.message });
       }
     } else {
       // For non-SMTP providers, keep any existing SMTP configs intact in case user switches back later
@@ -368,10 +374,12 @@ router.post('/settings', authenticateToken, requireUser, async (req, res) => {
     doc.updatedAt = new Date();
     console.log('[emailSettings] Saving EmailProvider for user:', userId);
     await doc.save();
+    closeSmtpTransports(String(doc._id));
     console.log('[emailSettings] EmailProvider saved for user:', userId, 'provider:', doc.provider);
 
     // Return the updated settings so the frontend can update its state
-    const normalizeSmtpConfig = (cfg) => ({
+    const toSmtpSettings = (cfg) => ({
+      _id: cfg?._id ? String(cfg._id) : undefined,
       name: cfg?.name || '',
       enabled: typeof cfg?.enabled === 'boolean' ? cfg.enabled : true,
       host: cfg?.host || '',
@@ -380,12 +388,26 @@ router.post('/settings', authenticateToken, requireUser, async (req, res) => {
       password: cfg?.password || '',
       encryption: cfg?.encryption || 'ssl',
       requireAuth: typeof cfg?.requireAuth === 'boolean' ? cfg.requireAuth : true,
+      multithreadingEnabled: cfg?.multithreadingEnabled === true,
+      threadCount: cfg?.threadCount ?? DEFAULT_SMTP_CONFIG.threadCount,
+      maxConcurrentConnections: cfg?.maxConcurrentConnections ?? DEFAULT_SMTP_CONFIG.maxConcurrentConnections,
+      connectionTimeout: cfg?.connectionTimeout ?? DEFAULT_SMTP_CONFIG.connectionTimeout,
+      autoAdjustThreads: cfg?.autoAdjustThreads === true,
+      sendingDelayEnabled: cfg?.sendingDelayEnabled === true,
+      sendingDelay: cfg?.sendingDelay ?? DEFAULT_SMTP_CONFIG.sendingDelay,
+      sendingDelayUnit: cfg?.sendingDelayUnit || DEFAULT_SMTP_CONFIG.sendingDelayUnit,
+      delayScope: cfg?.delayScope || DEFAULT_SMTP_CONFIG.delayScope,
+      randomizedDelayEnabled: cfg?.randomizedDelayEnabled === true,
+      minimumDelay: cfg?.minimumDelay ?? DEFAULT_SMTP_CONFIG.minimumDelay,
+      maximumDelay: cfg?.maximumDelay ?? DEFAULT_SMTP_CONFIG.maximumDelay,
+      retryEnabled: cfg?.retryEnabled === true,
+      maxRetryAttempts: cfg?.maxRetryAttempts ?? DEFAULT_SMTP_CONFIG.maxRetryAttempts,
     });
 
     const smtpConfigs = Array.isArray(doc.smtp)
-      ? doc.smtp.map(normalizeSmtpConfig)
+      ? doc.smtp.map(toSmtpSettings)
       : doc.smtp
-      ? [normalizeSmtpConfig(doc.smtp)]
+      ? [toSmtpSettings(doc.smtp)]
       : [];
 
     const settings = {
@@ -418,7 +440,8 @@ router.get('/settings', authenticateToken, requireUser, async (req, res) => {
       return;
     }
     // Transform nested structure for frontend (supports multiple SMTP configs)
-    const normalizeSmtpConfig = (cfg) => ({
+    const toSmtpSettings = (cfg) => ({
+      _id: cfg?._id ? String(cfg._id) : undefined,
       name: cfg?.name || '',
       enabled: typeof cfg?.enabled === 'boolean' ? cfg.enabled : true,
       host: cfg?.host || '',
@@ -427,12 +450,26 @@ router.get('/settings', authenticateToken, requireUser, async (req, res) => {
       password: cfg?.password || '',
       encryption: cfg?.encryption || 'ssl',
       requireAuth: typeof cfg?.requireAuth === 'boolean' ? cfg.requireAuth : true,
+      multithreadingEnabled: cfg?.multithreadingEnabled === true,
+      threadCount: cfg?.threadCount ?? DEFAULT_SMTP_CONFIG.threadCount,
+      maxConcurrentConnections: cfg?.maxConcurrentConnections ?? DEFAULT_SMTP_CONFIG.maxConcurrentConnections,
+      connectionTimeout: cfg?.connectionTimeout ?? DEFAULT_SMTP_CONFIG.connectionTimeout,
+      autoAdjustThreads: cfg?.autoAdjustThreads === true,
+      sendingDelayEnabled: cfg?.sendingDelayEnabled === true,
+      sendingDelay: cfg?.sendingDelay ?? DEFAULT_SMTP_CONFIG.sendingDelay,
+      sendingDelayUnit: cfg?.sendingDelayUnit || DEFAULT_SMTP_CONFIG.sendingDelayUnit,
+      delayScope: cfg?.delayScope || DEFAULT_SMTP_CONFIG.delayScope,
+      randomizedDelayEnabled: cfg?.randomizedDelayEnabled === true,
+      minimumDelay: cfg?.minimumDelay ?? DEFAULT_SMTP_CONFIG.minimumDelay,
+      maximumDelay: cfg?.maximumDelay ?? DEFAULT_SMTP_CONFIG.maximumDelay,
+      retryEnabled: cfg?.retryEnabled === true,
+      maxRetryAttempts: cfg?.maxRetryAttempts ?? DEFAULT_SMTP_CONFIG.maxRetryAttempts,
     });
 
     const smtpConfigs = Array.isArray(doc.smtp)
-      ? doc.smtp.map(normalizeSmtpConfig)
+      ? doc.smtp.map(toSmtpSettings)
       : doc.smtp
-      ? [normalizeSmtpConfig(doc.smtp)]
+      ? [toSmtpSettings(doc.smtp)]
       : [];
 
     const settings = {
@@ -537,7 +574,7 @@ router.post('/subject-preview', authenticateToken, requireUser, async (req, res)
 // POST /settings/test will perform connection verification without
 // persisting any data.  Useful for checking SMTP credentials and network
 // reachability before attempting to send email.
-router.post('/settings/test', authenticateToken, requireUser, async (req, res) => {
+router.post('/settings/test', authenticateToken, requireUser, requireSenderLicense, async (req, res) => {
   try {
     const { provider, smtp } = req.body;
 
@@ -557,9 +594,9 @@ router.post('/settings/test', authenticateToken, requireUser, async (req, res) =
           host: active.host,
           port: Number(active.port || 587),
           logger: false,
-          connectionTimeout: 10000,
-          greetingTimeout: 10000,
-          socketTimeout: 10000,
+          connectionTimeout: Number(active.connectionTimeout) || 30000,
+          greetingTimeout: Number(active.connectionTimeout) || 30000,
+          socketTimeout: Number(active.connectionTimeout) || 30000,
         };
         const encryption = active.encryption || 'ssl';
         const port = Number(active.port || 587);
@@ -625,13 +662,8 @@ router.post('/cancel', authenticateToken, requireUser, async (req, res) => {
     if (jobId) {
       const job = await SendingJob.findOne({ _id: jobId, userId });
       if (!job) return res.status(404).json({ success: false, error: 'Sending job not found' });
-      if (!['Completed', 'Failed', 'Cancelled', 'Partially Cancelled'].includes(job.status)) {
-        job.cancellationRequested = true;
-        job.cancellationRequestedAt = new Date();
-        job.status = 'Cancellation Requested';
-        await job.save();
-      }
-      return res.json({ success: true, cancellationRequested: true, job });
+      const updatedJob = await cancelSendingJob(job._id);
+      return res.json({ success: true, cancellationRequested: true, job: updatedJob });
     }
     const controller = operationRegistry.get(String(userId));
     if (!controller) {
@@ -649,7 +681,7 @@ router.post('/cancel', authenticateToken, requireUser, async (req, res) => {
 // =====================
 // Uses braced placeholders like {RECIPIENT_NAME}, {RECIPIENT_EMAIL}, etc.
 // Works exactly like professional mass email senders
-router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload.array('attachments'), async (req, res) => {
+router.post('/send', authenticateToken, requireUser, requireSenderLicense, requireAuthorizedIp, upload.array('attachments'), async (req, res) => {
   try {
     const userId = req.user._id;
     {
@@ -659,21 +691,30 @@ router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload
       ...(typeof toValue === 'string' ? toValue.split(/,|\n/) : Array.isArray(toValue) ? toValue : []),
       ...(typeof bccValue === 'string' ? bccValue.split(/,|\n/) : Array.isArray(bccValue) ? bccValue : []),
     ].map(value => String(value).trim()).filter(value => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value));
-    const uniqueRecipients = [...new Set(recipients)];
+    const uniqueRecipients = [...new Map(recipients.map(recipient => [recipient.toLowerCase(), recipient])).values()];
     if (uniqueRecipients.length === 0) return res.status(400).json({ success: false, error: 'At least one valid recipient email is required' });
     if (req.body.idempotencyKey) {
       const existing = await SendingJob.findOne({ userId, channel: 'email', idempotencyKey: req.body.idempotencyKey });
-      if (existing) return res.json({ success: true, queued: true, jobId: existing._id, status: existing.status });
+      if (existing) return res.json({
+        success: true,
+        queued: true,
+        jobId: existing._id,
+        status: existing.status,
+        operationState: existing.operationState,
+        total: existing.recipients.length,
+      });
     }
     const jobAttachments = (req.files || []).map(file => ({
       filename: file.originalname,
       path: file.path,
       contentType: file.mimetype,
     }));
+    const smtpSettingsSnapshot = await getEmailSendingSettingsSnapshot(userId);
     const job = await SendingJob.create({
       userId,
       channel: 'email',
       status: 'Queued',
+      smtpSettingsSnapshot,
       idempotencyKey: req.body.idempotencyKey || null,
       payload: {
         subject: req.body.subject || '',
@@ -689,7 +730,7 @@ router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload
       recipients: uniqueRecipients.map(recipient => ({ recipient, status: 'Queued' })),
     });
     await startSendingJob(job._id);
-    return res.status(202).json({ success: true, queued: true, jobId: job._id, status: job.status, total: uniqueRecipients.length });
+    return res.status(202).json({ success: true, queued: true, jobId: job._id, status: job.status, operationState: job.operationState, total: uniqueRecipients.length });
     }
     const { to, bcc, subject, body, bodyPlainText, replyTo, fromName, fromEmail, bodyImage, ctaText, ctaLink, htmlAlignment, htmlMarginTop, htmlMarginBottom, subjectMode, fromNameSelectionMode, fromEmailSelectionMode, analysis } = req.body;
     const timezone = req.body.timezone || 'UTC';
@@ -1262,7 +1303,7 @@ router.post('/send', authenticateToken, requireUser, requireAuthorizedIp, upload
 //   "format": "html",
 //   "timezone": "UTC"
 // }
-router.post('/send-bulk', authenticateToken, requireUser, requireAuthorizedIp, upload.array('attachments'), async (req, res) => {
+router.post('/send-bulk', authenticateToken, requireUser, requireSenderLicense, requireAuthorizedIp, upload.array('attachments'), async (req, res) => {
   try {
     const userId = req.user._id;
     let recipientsPayload = req.body.recipients;
@@ -1271,21 +1312,30 @@ router.post('/send-bulk', authenticateToken, requireUser, requireAuthorizedIp, u
     }
     if (Array.isArray(recipientsPayload) && recipientsPayload.length > 0) {
       const recipients = recipientsPayload.map(r => String(r.email || r.recipient || r).trim()).filter(r => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r));
-      const uniqueRecipients = [...new Set(recipients)];
+      const uniqueRecipients = [...new Map(recipients.map(recipient => [recipient.toLowerCase(), recipient])).values()];
       if (uniqueRecipients.length > 0) {
         if (req.body.idempotencyKey) {
           const existing = await SendingJob.findOne({ userId, channel: 'email', idempotencyKey: req.body.idempotencyKey });
-          if (existing) return res.json({ success: true, queued: true, jobId: existing._id, status: existing.status });
+          if (existing) return res.json({
+            success: true,
+            queued: true,
+            jobId: existing._id,
+            status: existing.status,
+            operationState: existing.operationState,
+            total: existing.recipients.length,
+          });
         }
         const attachments = (req.files || []).map(file => ({
           filename: file.originalname,
           path: file.path,
           contentType: file.mimetype,
         }));
+        const smtpSettingsSnapshot = await getEmailSendingSettingsSnapshot(userId);
         const job = await SendingJob.create({
           userId,
           channel: 'email',
           status: 'Queued',
+          smtpSettingsSnapshot,
           idempotencyKey: req.body.idempotencyKey || null,
           payload: {
             subject: req.body.subject || '',
@@ -1299,7 +1349,7 @@ router.post('/send-bulk', authenticateToken, requireUser, requireAuthorizedIp, u
           recipients: uniqueRecipients.map(recipient => ({ recipient, status: 'Queued' })),
         });
         await startSendingJob(job._id);
-        return res.status(202).json({ success: true, queued: true, jobId: job._id, status: job.status, total: uniqueRecipients.length });
+        return res.status(202).json({ success: true, queued: true, jobId: job._id, status: job.status, operationState: job.operationState, total: uniqueRecipients.length });
       }
     }
     const { subject, body, bodyPlainText, recipients, replyTo, fromName, fromEmail, timezone = 'UTC' } = req.body;
