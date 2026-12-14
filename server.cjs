@@ -337,7 +337,9 @@ app.use('*', (req, res) => {
 });
 
 const PORT = Number(process.env.PORT || 5000);
-const HOST = process.env.HOST || '127.0.0.1';
+
+// Render requires the server to listen on all network interfaces.
+const HOST = '0.0.0.0';
 
 // Bank encryption support has been retired. The old validation function
 // is kept for reference but no longer performs any checks or requires
