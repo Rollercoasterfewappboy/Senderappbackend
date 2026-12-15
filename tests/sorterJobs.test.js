@@ -3,9 +3,17 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 
-vi.mock('../services/emailSorter.js', () => ({
-  DEFINITION_VERSION: 1,
-  lookupDomainMx: vi.fn(async (domain) => ({
+const require = createRequire(import.meta.url);
+const emailSorter = require('../services/emailSorter.js');
+vi.spyOn(emailSorter, 'lookupDomainMx').mockImplementation(async (domain) => domain === 'gmail.com' ? ({
+    domain,
+    mxRecords: [{ exchange: 'gmail-smtp-in.l.google.com', priority: 5 }],
+    dnsStatus: 'Valid MX Found',
+    provider: 'Gmail',
+    providerCategory: 'Consumer mailbox provider',
+    confidence: 'Confirmed',
+    evidence: 'Known Gmail consumer domain.',
+  }) : ({
     domain,
     mxRecords: [],
     dnsStatus: 'Invalid Domain',
@@ -13,10 +21,8 @@ vi.mock('../services/emailSorter.js', () => ({
     providerCategory: null,
     confidence: 'Unknown',
     evidence: 'DNS does not provide an MX answer for this domain.',
-  })),
-}));
+  }));
 
-const require = createRequire(import.meta.url);
 const SorterJob = require('../models/SorterJob.js');
 const SorterResult = require('../models/SorterResult.js');
 const SorterCache = require('../models/SorterCache.js');
@@ -35,7 +41,7 @@ async function waitForJob(jobId, expectedStatus, timeoutMs = 12000) {
 }
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
+  mongoServer = await MongoMemoryServer.create({ instance: { launchTimeout: 30000 } });
   await mongoose.connect(mongoServer.getUri());
 });
 
@@ -49,6 +55,37 @@ afterAll(async () => {
 });
 
 describe('persistent Email Sorter jobs', () => {
+  it.each([1000, 10000])('processes %s records in bounded batches and preserves provider totals', async (recordCount) => {
+    const userId = new mongoose.Types.ObjectId();
+    const job = await SorterJob.create({ userId, filename: `scale-${recordCount}.txt`, status: 'Processing', total: recordCount });
+    const insertBatchSize = 1000;
+    for (let offset = 0; offset < recordCount; offset += insertBatchSize) {
+      const end = Math.min(offset + insertBatchSize, recordCount);
+      const records = Array.from({ length: end - offset }, (_, index) => {
+        const number = offset + index;
+        return {
+          userId,
+          jobId: job._id,
+          originalEmail: `user${number}@gmail.com`,
+          email: `user${number}@gmail.com`,
+          domain: 'gmail.com',
+          status: 'Pending',
+        };
+      }, 120000);
+      await SorterResult.insertMany(records);
+    }
+
+    await runSorterJob(job._id);
+    const completed = await waitForJob(job._id, 'Completed', 60000);
+    expect(completed).toMatchObject({
+      total: recordCount,
+      processed: recordCount,
+      classified: recordCount,
+      providerCounts: { Gmail: recordCount },
+    });
+    expect(await SorterResult.countDocuments({ jobId: job._id, status: 'Pending' })).toBe(0);
+  });
+
   it('classifies invalid records from DNS evidence and updates persistent progress', async () => {
     const userId = new mongoose.Types.ObjectId();
     const job = await SorterJob.create({ userId, filename: 'contacts.txt', status: 'Processing', total: 2 });

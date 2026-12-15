@@ -38,5 +38,7 @@ const EmailVerificationResultSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 EmailVerificationResultSchema.index({ jobId: 1, email: 1 }, { unique: true });
+EmailVerificationResultSchema.index({ jobId: 1, status: 1, _id: 1 });
+EmailVerificationResultSchema.index({ jobId: 1, userId: 1, _id: 1 });
 
 module.exports = mongoose.model('EmailVerificationResult', EmailVerificationResultSchema);

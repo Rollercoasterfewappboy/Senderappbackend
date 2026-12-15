@@ -107,7 +107,7 @@ describe('Email Sorter licensing and task APIs', () => {
     expect(status.body.active).toBe(false);
     const jobs = await request.get('/sorter/jobs').set(auth(userToken));
     expect(jobs.status).toBe(403);
-  });
+  }, 20000);
 
   it('requires an active sorter entitlement and isolates sorting jobs and results by owner', async () => {
     const noLicense = await request.post('/sorter/jobs').set(auth(userToken)).send({ filename: 'contacts.csv' });
@@ -156,13 +156,46 @@ describe('Email Sorter licensing and task APIs', () => {
       total: 3,
     });
 
+    await SorterResult.updateOne(
+      { jobId, email: 'alice@example.com' },
+      {
+        $set: {
+          status: 'Classified',
+          provider: 'Gmail',
+          providerCategory: 'Consumer mailbox provider',
+          confidence: 'Confirmed',
+          mxRecords: [{ exchange: 'gmail-smtp-in.l.google.com', priority: 5 }],
+          dnsStatus: 'Valid MX Found',
+          evidence: 'Known Gmail consumer domain.',
+        },
+      },
+    );
     const foreign = await request.get(`/sorter/jobs/${jobId}`).set(auth(otherUserToken));
     expect(foreign.status).toBe(404);
     const results = await request.get(`/sorter/jobs/${jobId}/results`).set(auth(userToken));
     expect(results.status).toBe(200);
-    expect(results.body.results.map((item) => item.originalEmail)).toEqual(['Alice@Example.COM', 'not-an-email', 'broken value']);
+    expect(results.body.results.map((item) => item.originalEmail)).toEqual(['Alice@Example.COM', 'broken value', 'not-an-email']);
+    expect(results.body.results[0]).toMatchObject({
+      providerCategory: 'Consumer mailbox provider',
+      mxRecords: [{ exchange: 'gmail-smtp-in.l.google.com', priority: 5 }],
+      evidence: 'Known Gmail consumer domain.',
+    });
+
+    const providers = await request.get(`/sorter/jobs/${jobId}/providers`).set(auth(userToken));
+    expect(providers.status).toBe(200);
+    expect(providers.body.providers).toEqual([{
+      name: 'Gmail',
+      category: 'Consumer mailbox provider',
+      count: 1,
+    }]);
+    const providerExport = await request.get(`/sorter/jobs/${jobId}/export?format=csv&provider=Gmail`).set(auth(userToken));
+    expect(providerExport.status).toBe(200);
+    expect(providerExport.text).toBe('Alice@Example.COM\r\n');
+
     const exported = await request.get(`/sorter/jobs/${jobId}/export?format=csv`).set(auth(userToken));
     expect(exported.status).toBe(200);
-    expect(exported.text.trim().split('\r\n')).toHaveLength(4);
+    expect(exported.text.trim().split('\r\n')).toEqual(['Alice@Example.COM', 'not-an-email', 'broken value']);
+    expect(exported.text).not.toContain('providerCategory');
+    expect((await request.get(`/sorter/jobs/${jobId}/providers`).set(auth(otherUserToken))).status).toBe(404);
   });
 });

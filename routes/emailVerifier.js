@@ -341,24 +341,46 @@ router.get('/jobs/:id/results', authenticateToken, requireUser, requireVerifierE
 });
 
 router.get('/jobs/:id/export', authenticateToken, requireUser, requireVerifierEntitlement, async (req, res) => {
+  let cursor;
   try {
     const job = await EmailVerificationJob.findById(req.params.id).select('userId').lean();
     if (!isOwnedJob(job, req.user._id)) return res.status(404).json({ success: false, error: 'Verification job not found.' });
-    const format = req.query.format === 'txt' ? 'txt' : 'csv';
+    const format = req.query.format || 'csv';
+    if (!['csv', 'txt'].includes(format)) {
+      return res.status(400).json({ success: false, error: 'Export format must be csv or txt.' });
+    }
     res.setHeader('Content-Type', format === 'csv' ? 'text/csv; charset=utf-8' : 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="email-verification-results.${format}"`);
+    const write = async (chunk) => {
+      if (res.destroyed) throw new Error('Export client disconnected.');
+      if (res.write(chunk)) return;
+      await new Promise((resolve, reject) => {
+        const cleanup = () => {
+          res.removeListener('drain', onDrain);
+          res.removeListener('close', onClose);
+          res.removeListener('error', onError);
+        };
+        const onDrain = () => { cleanup(); resolve(); };
+        const onClose = () => { cleanup(); reject(new Error('Export client disconnected.')); };
+        const onError = (error) => { cleanup(); reject(error); };
+        res.once('drain', onDrain);
+        res.once('close', onClose);
+        res.once('error', onError);
+        if (res.destroyed) onClose();
+      });
+    };
     if (format === 'csv') {
-      res.write('email,status,mailboxExistence,domainStatus,dnsStatus,dnsRecords,mxStatus,mxRecords,mxTargetResolution,mailServerAvailability,provider,disposableStatus,disposableDatasetVersion,roleBased,catchAllStatus,smtpStatus,portStatus,authorizedSendingIpUsed,actualOutboundSourceIp,verificationMethod,confidence,reason,verifiedAt\r\n');
+      await write('email,status,mailboxExistence,domainStatus,dnsStatus,dnsRecords,mxStatus,mxRecords,mxTargetResolution,mailServerAvailability,provider,disposableStatus,disposableDatasetVersion,roleBased,catchAllStatus,smtpStatus,portStatus,authorizedSendingIpUsed,actualOutboundSourceIp,verificationMethod,confidence,reason,verifiedAt\r\n');
     }
-    const cursor = EmailVerificationResult.find({ jobId: req.params.id, userId: req.user._id })
+    cursor = EmailVerificationResult.find({ jobId: req.params.id, userId: req.user._id })
       .sort({ _id: 1 })
       .lean()
       .cursor();
     for await (const result of cursor) {
       if (format === 'txt') {
-        res.write(`${result.originalEmail}\t${result.status}\t${result.mailboxExistence}\t${result.domainStatus}\t${result.mxStatus}\t${result.reason}\r\n`);
+        await write(`${result.originalEmail}\t${result.status}\t${result.mailboxExistence}\t${result.domainStatus}\t${result.mxStatus}\t${result.reason}\r\n`);
       } else {
-        res.write([
+        await write([
           result.originalEmail, result.status, result.mailboxExistence, result.domainStatus,
           result.dnsStatus, JSON.stringify(result.dnsRecords || {}),
           result.mxStatus, JSON.stringify(result.mxRecords || []),
@@ -372,6 +394,8 @@ router.get('/jobs/:id/export', authenticateToken, requireUser, requireVerifierEn
     }
     return res.end();
   } catch (error) {
+    if (cursor) await cursor.close().catch(() => {});
+    if (res.destroyed) return;
     console.error('[Advanced Email Verifier] Export failed:', error);
     if (!res.headersSent) return res.status(500).json({ success: false, error: 'Unable to export verification results.' });
     return res.end();

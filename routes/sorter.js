@@ -19,9 +19,13 @@ function isOwnedJob(job, userId) {
   return job && String(job.userId) === String(userId);
 }
 
-function escapeCsv(value) {
-  const text = value == null ? '' : String(value);
-  return `"${text.replace(/"/g, '""')}"`;
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function writeWithBackpressure(res, chunk) {
+  if (res.write(chunk)) return Promise.resolve();
+  return new Promise((resolve) => res.once('drain', resolve));
 }
 
 router.get('/license', authenticateToken, requireUser, async (req, res) => {
@@ -226,6 +230,23 @@ router.get('/jobs/:id', authenticateToken, requireUser, requireSorterEntitlement
   }
 });
 
+router.get('/jobs/:id/providers', authenticateToken, requireUser, requireSorterEntitlement, async (req, res) => {
+  try {
+    const job = await SorterJob.findById(req.params.id).select('userId').lean();
+    if (!isOwnedJob(job, req.user._id)) return res.status(404).json({ success: false, error: 'Sorter job not found.' });
+    const providers = await SorterResult.aggregate([
+      { $match: { jobId: job._id, userId: req.user._id, status: 'Classified', provider: { $type: 'string', $ne: '' } } },
+      { $group: { _id: { name: '$provider', category: '$providerCategory' }, count: { $sum: 1 } } },
+      { $sort: { '_id.name': 1 } },
+      { $project: { _id: 0, name: '$_id.name', category: '$_id.category', count: 1 } },
+    ]);
+    return res.json({ success: true, providers });
+  } catch (error) {
+    console.error('[Email Sorter] Failed to load provider counts:', error);
+    return res.status(500).json({ success: false, error: 'Unable to load provider counts.' });
+  }
+});
+
 router.post('/jobs/:id/:action', authenticateToken, requireUser, requireSorterEntitlement, async (req, res) => {
   const { action } = req.params;
   if (!['pause', 'resume', 'cancel'].includes(action)) return res.status(404).json({ success: false, error: 'Unknown task action.' });
@@ -266,8 +287,38 @@ router.get('/jobs/:id/results', authenticateToken, requireUser, requireSorterEnt
     } else if (req.query.provider) {
       query.provider = String(req.query.provider).slice(0, 100);
     }
+    if (req.query.status) {
+      const allowedStatuses = ['Pending', 'Classified', 'Invalid', 'Unknown'];
+      const status = String(req.query.status);
+      if (!allowedStatuses.includes(status)) {
+        return res.status(400).json({ success: false, error: 'Unsupported result status filter.' });
+      }
+      query.status = status;
+    }
+    const search = String(req.query.search || '').trim().slice(0, 160);
+    if (search) {
+      const expression = { $regex: escapeRegex(search), $options: 'i' };
+      query.$or = [
+        { originalEmail: expression },
+        { email: expression },
+        { domain: expression },
+        { provider: expression },
+        { providerCategory: expression },
+        { confidence: expression },
+        { dnsStatus: expression },
+        { evidence: expression },
+        { source: expression },
+      ];
+    }
+    const sortableFields = new Set([
+      'originalEmail', 'domain', 'provider', 'providerCategory',
+      'confidence', 'dnsStatus', 'status', 'updatedAt',
+    ]);
+    const requestedSort = String(req.query.sortBy || 'originalEmail');
+    const sortBy = sortableFields.has(requestedSort) ? requestedSort : 'originalEmail';
+    const sortOrder = req.query.sortOrder === 'desc' ? -1 : 1;
     const [results, total] = await Promise.all([
-      SorterResult.find(query).sort({ _id: 1 }).skip((page - 1) * limit).limit(limit).lean(),
+      SorterResult.find(query).sort({ [sortBy]: sortOrder, _id: 1 }).skip((page - 1) * limit).limit(limit).lean(),
       SorterResult.countDocuments(query),
     ]);
     return res.json({ success: true, results, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } });
@@ -281,28 +332,24 @@ router.get('/jobs/:id/export', authenticateToken, requireUser, requireSorterEnti
   try {
     const job = await SorterJob.findById(req.params.id).select('userId').lean();
     if (!isOwnedJob(job, req.user._id)) return res.status(404).json({ success: false, error: 'Sorter job not found.' });
-    const format = req.query.format === 'txt' ? 'txt' : 'csv';
+    const format = String(req.query.format || '').toLowerCase();
+    if (!['csv', 'txt'].includes(format)) {
+      return res.status(400).json({ success: false, error: 'Choose CSV or TXT export format.' });
+    }
     const provider = String(req.query.provider || '').slice(0, 100);
     const query = { jobId: req.params.id, userId: req.user._id };
     if (req.query.zimbra === 'true') {
       query['mxRecords.exchange'] = { $regex: 'zimbra', $options: 'i' };
     } else if (provider) {
       query.provider = provider;
+      query.status = 'Classified';
     }
     res.setHeader('Content-Type', format === 'csv' ? 'text/csv; charset=utf-8' : 'text/plain; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="sorter-results.${format}"`);
-    if (format === 'csv') res.write('email,domain,provider,providerCategory,confidence,dnsStatus,mxRecords,evidence\r\n');
-    const cursor = SorterResult.find(query).sort({ _id: 1 }).lean().cursor();
+    const safeProvider = provider.replace(/[^a-z0-9_-]/gi, '_') || 'sorter-results';
+    res.setHeader('Content-Disposition', `attachment; filename="${safeProvider}.${format}"`);
+    const cursor = SorterResult.find(query).sort({ _id: 1 }).select('originalEmail').lean().cursor({ batchSize: 500 });
     for await (const record of cursor) {
-      if (format === 'txt') {
-        res.write(`${record.originalEmail}\r\n`);
-      } else {
-        const mx = (record.mxRecords || []).map((item) => `${item.exchange} (${item.priority})`).join('; ');
-        res.write([
-          record.originalEmail, record.domain, record.provider, record.providerCategory,
-          record.confidence, record.dnsStatus, mx, record.evidence,
-        ].map(escapeCsv).join(',') + '\r\n');
-      }
+      await writeWithBackpressure(res, `${record.originalEmail}\r\n`);
     }
     return res.end();
   } catch (error) {

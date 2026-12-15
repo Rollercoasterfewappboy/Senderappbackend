@@ -45,7 +45,7 @@ async function waitForJob(jobId, status) {
 beforeAll(async () => {
   process.env.JWT_SECRET = 'email-verifier-route-test-secret';
   process.env.GLOBAL_ADMIN_EMAIL = 'admin@example.test';
-  mongoServer = await MongoMemoryServer.create();
+  mongoServer = await MongoMemoryServer.create({ instance: { launchTimeout: 30000 } });
   await mongoose.connect(mongoServer.getUri());
   const app = express();
   app.use(express.json());
@@ -187,5 +187,18 @@ describe('Advanced Email Verifier routes and shared licensing', () => {
     expect(exported.text).toContain('mailboxExistence');
     expect(exported.text).toContain('active SMTP probing disabled');
     expect(exported.text.trim().split('\r\n')).toHaveLength(3);
+
+    const textExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=txt`).set(auth(userToken));
+    expect(textExport.status).toBe(200);
+    expect(textExport.text).toContain('not-an-email\tInvalid');
+    expect(textExport.text.trim().split('\r\n')).toHaveLength(2);
+    const unsupportedExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=json`).set(auth(userToken));
+    expect(unsupportedExport.status).toBe(400);
+
+    const single = await request.post('/email-verifier/verify').set(auth(userToken)).send({ email: 'not-an-email' });
+    expect(single.status).toBe(202);
+    const singleJob = await waitForJob(single.body.job._id, 'Completed');
+    expect(singleJob).toMatchObject({ total: 1, processed: 1, invalid: 1 });
+    expect(await EmailVerificationResult.countDocuments({ jobId: singleJob._id, status: 'Invalid' })).toBe(1);
   });
 });

@@ -4,7 +4,7 @@ const SorterCache = require('../models/SorterCache.js');
 const { DEFINITION_VERSION, lookupDomainMx } = require('./emailSorter.js');
 
 const activeJobs = new Set();
-const BATCH_SIZE = 40;
+const BATCH_SIZE = 250;
 const DNS_CONCURRENCY = 5;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 

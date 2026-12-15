@@ -3,7 +3,7 @@ const EmailVerificationResult = require('../models/EmailVerificationResult.js');
 const { classifyEmailAddress, lookupDomainMxWithRetry } = require('./emailVerifier.js');
 
 const activeJobs = new Set();
-const BATCH_SIZE = 25;
+const BATCH_SIZE = 100;
 const COUNTER_BY_STATUS = {
   Valid: 'valid',
   Invalid: 'invalid',
@@ -52,7 +52,6 @@ async function runEmailVerificationJob(jobId) {
   const jobKey = String(jobId);
   if (activeJobs.has(jobKey)) return;
   activeJobs.add(jobKey);
-  const domainMemo = new Map();
   try {
     const initialJob = await EmailVerificationJob.findById(jobId);
     if (initialJob?.status === 'Processing') await reconcileVerificationProgress(initialJob);
@@ -82,6 +81,7 @@ async function runEmailVerificationJob(jobId) {
         return;
       }
 
+      const domainMemo = new Map();
       await lookupBatchDomains(job, records, domainMemo);
       const operations = records.map((record) => {
         const verification = classifyEmailAddress(
