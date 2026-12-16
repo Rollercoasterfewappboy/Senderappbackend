@@ -133,6 +133,36 @@ async function createRecipientsForJob(job, addresses, { status = 'Queued', batch
   return { totalRecipients, insertedCandidates };
 }
 
+async function clearPriorActiveEmailFailures(userId, newJobId) {
+  if (!userId || !newJobId) throw new Error('A user ID and new sending-job ID are required to reset failed recipients.');
+  const [normalizedResult, legacyResult] = await Promise.all([
+    SendingRecipient.updateMany(
+      {
+        userId,
+        channel: 'email',
+        jobId: { $ne: newJobId },
+        status: 'Failed',
+        failedRecipientCleared: { $ne: true },
+      },
+      { $set: { failedRecipientCleared: true } },
+    ),
+    SendingJob.updateMany(
+      {
+        userId,
+        channel: 'email',
+        _id: { $ne: newJobId },
+        'recipients.status': 'Failed',
+      },
+      { $set: { 'recipients.$[recipient].failedRecipientCleared': true } },
+      { arrayFilters: [{ 'recipient.status': 'Failed' }] },
+    ),
+  ]);
+  return {
+    normalizedRecipients: normalizedResult.modifiedCount || 0,
+    legacyRecipients: legacyResult.modifiedCount || 0,
+  };
+}
+
 async function migrateLegacyEmailJob(job, { batchSize = RECIPIENT_BATCH_SIZE } = {}) {
   const uniqueRecipients = new Map();
   let ordinal = 0;
@@ -203,6 +233,7 @@ async function migrateLegacyEmailJobs({ batchSize = RECIPIENT_BATCH_SIZE, onJobM
 
 module.exports = {
   RECIPIENT_BATCH_SIZE,
+  clearPriorActiveEmailFailures,
   createCounterSummary,
   createRecipientsForJob,
   getRecipientKey,

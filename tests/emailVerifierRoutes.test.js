@@ -197,23 +197,26 @@ describe('Advanced Email Verifier routes and shared licensing', () => {
       processed: 3,
       invalid: 3,
     });
-    const exported = await request.get(`/email-verifier/jobs/${jobId}/export?format=csv`).set(auth(userToken));
+    const exported = await request.get(`/email-verifier/jobs/${jobId}/export?format=csv&classification=Invalid`).set(auth(userToken));
     expect(exported.status).toBe(200);
-    expect(exported.text.split('\r\n')[0]).toBe('email');
+    expect(exported.headers['x-export-count']).toBe('3');
+    expect(exported.text.startsWith('not-an-email\n')).toBe(true);
     expect(exported.text).toContain('not-an-email');
     expect(exported.text).not.toContain('verificationLevel');
     expect(exported.text).not.toContain('Not Established');
     expect(exported.text).not.toContain('active SMTP probing disabled');
-    expect(exported.text.trim().split('\r\n')).toHaveLength(4);
+    expect(exported.text.trim().split('\n')).toHaveLength(3);
 
-    const textExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=txt`).set(auth(userToken));
+    const textExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=txt&classification=Invalid`).set(auth(userToken));
     expect(textExport.status).toBe(200);
-    expect(textExport.text).toContain('not-an-email\r\n');
+    expect(textExport.text).toContain('not-an-email\n');
     expect(textExport.text).not.toContain('\t');
     expect(textExport.text).not.toContain('Invalid');
-    expect(textExport.text.trim().split('\r\n')).toHaveLength(3);
-    const unsupportedExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=json`).set(auth(userToken));
+    expect(textExport.text.trim().split('\n')).toHaveLength(3);
+    const unsupportedExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=json&classification=Invalid`).set(auth(userToken));
     expect(unsupportedExport.status).toBe(400);
+    const unclassifiedExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=csv`).set(auth(userToken));
+    expect(unclassifiedExport.status).toBe(400);
 
     const largeAddressBatch = Array.from({ length: 2500 }, (_, index) => ({
       userId: user._id,
@@ -223,12 +226,15 @@ describe('Advanced Email Verifier routes and shared licensing', () => {
       status: 'Valid',
     }));
     await EmailVerificationResult.insertMany(largeAddressBatch);
-    const largeTxtExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=txt`).set(auth(userToken));
-    const largeExportAddresses = largeTxtExport.text.trim().split('\r\n');
+    const largeTxtExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=txt&classification=Valid`).set(auth(userToken));
+    const largeExportAddresses = largeTxtExport.text.split('\n');
     expect(largeTxtExport.status).toBe(200);
-    expect(largeExportAddresses).toHaveLength(2503);
-    expect(largeExportAddresses[largeExportAddresses.length - 1]).toBe('bulk-2499@example.test');
+    expect(largeTxtExport.headers['x-export-count']).toBe('2500');
+    expect(largeExportAddresses).toHaveLength(2501);
+    expect(largeExportAddresses[0]).toBe('bulk-0@example.test');
+    expect(largeExportAddresses[2499]).toBe('bulk-2499@example.test');
     expect(largeTxtExport.text).not.toContain('\t');
+    expect(largeTxtExport.text).not.toContain('not-an-email');
 
     const single = await request.post('/email-verifier/verify').set(auth(userToken)).send({ email: 'not-an-email' });
     expect(single.status).toBe(202);
@@ -236,6 +242,69 @@ describe('Advanced Email Verifier routes and shared licensing', () => {
     expect(singleJob).toMatchObject({ total: 1, processed: 1, invalid: 1 });
     expect(await EmailVerificationResult.countDocuments({ jobId: singleJob._id, status: 'Invalid' })).toBe(1);
   }, 20000);
+
+  it('exports only saved Valid, Invalid, and Risky classifications as separate email-only streams', async () => {
+    const key = generateProductLicenseKey(VERIFIER_PRODUCT_ID);
+    await SorterLicense.create({
+      product: VERIFIER_PRODUCT_ID,
+      keyHash: hashLicenseKey(key),
+      keyId: new mongoose.Types.ObjectId().toString(),
+      maskedKey: maskLicenseKey(key),
+      status: 'Active',
+      createdBy: 'test-admin',
+      assignedTo: user._id,
+    });
+    await request.post('/email-verifier/license/redeem').set(auth(userToken)).send({ key });
+    const job = await EmailVerificationJob.create({
+      userId: user._id,
+      filename: 'classified-list.csv',
+      status: 'Completed',
+      total: 6,
+      processed: 6,
+    });
+    await EmailVerificationResult.insertMany([
+      { userId: user._id, jobId: job._id, originalEmail: 'valid@example.test', email: 'valid@example.test', status: 'Valid' },
+      { userId: user._id, jobId: job._id, originalEmail: 'invalid@example.test', email: 'invalid@example.test', status: 'Invalid' },
+      { userId: user._id, jobId: job._id, originalEmail: 'risky@example.test', email: 'risky@example.test', status: 'Risky' },
+      { userId: user._id, jobId: job._id, originalEmail: 'catchall@example.test', email: 'catchall@example.test', status: 'Catch-All' },
+      { userId: user._id, jobId: job._id, originalEmail: 'unknown@example.test', email: 'unknown@example.test', status: 'Unknown' },
+      { userId: user._id, jobId: job._id, originalEmail: 'pending@example.test', email: 'pending@example.test', status: 'Pending' },
+    ]);
+
+    for (const [classification, address] of [
+      ['Valid', 'valid@example.test'],
+      ['Invalid', 'invalid@example.test'],
+      ['Risky', 'risky@example.test'],
+    ]) {
+      for (const format of ['csv', 'txt']) {
+        const exported = await request.get(`/email-verifier/jobs/${job._id}/export?format=${format}&classification=${classification}`)
+          .set(auth(userToken));
+        expect(exported.status).toBe(200);
+        expect(exported.headers['x-export-count']).toBe('1');
+        expect(exported.text).toBe(`${address}\n`);
+        expect(exported.text).not.toContain('status');
+        expect(exported.text).not.toContain('email,');
+      }
+    }
+
+    const foreignExport = await request.get(`/email-verifier/jobs/${job._id}/export?format=csv&classification=Invalid`)
+      .set(auth(otherUserToken));
+    expect(foreignExport.status).toBe(403);
+    const invalidFormatClassification = await request.get(`/email-verifier/jobs/${job._id}/export?format=csv&classification=Catch-All`)
+      .set(auth(userToken));
+    expect(invalidFormatClassification.status).toBe(400);
+
+    const emptyJob = await EmailVerificationJob.create({ userId: user._id, status: 'Completed' });
+    const emptyExport = await request.get(`/email-verifier/jobs/${emptyJob._id}/export?format=txt&classification=Invalid`)
+      .set(auth(userToken));
+    expect(emptyExport.status).toBe(200);
+    expect(emptyExport.headers['x-export-count']).toBe('0');
+    expect(emptyExport.text).toBe('');
+    const activeJob = await EmailVerificationJob.create({ userId: user._id, status: 'Processing' });
+    const incompleteExport = await request.get(`/email-verifier/jobs/${activeJob._id}/export?format=csv&classification=Valid`)
+      .set(auth(userToken));
+    expect(incompleteExport.status).toBe(409);
+  });
 
   it('requires verifier entitlement and distinguishes verified service egress from the authorized Sending IP', async () => {
     user.selfManagedIp = '1.1.1.1';

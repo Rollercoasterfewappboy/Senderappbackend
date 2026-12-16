@@ -534,7 +534,7 @@ async function getNextNormalizedRecipient(jobId, workerId, control) {
     if (candidate) {
       const previousRecipient = await SendingRecipient.findOneAndUpdate(
         { _id: candidate._id, status: candidate.status },
-        { $set: { status: 'Processing', workerId, nextAttemptAt: null }, $inc: { attempts: 1 } },
+        { $set: { status: 'Processing', workerId, nextAttemptAt: null, failedRecipientCleared: false }, $inc: { attempts: 1 } },
         { new: false },
       );
       if (!previousRecipient) continue;
@@ -867,6 +867,7 @@ async function processEmailJob(jobId) {
                     error: null,
                     workerId,
                     nextAttemptAt: null,
+                    failedRecipientCleared: false,
                   },
                   inc: { attempts: 1 },
                   allowedStatuses: normalizedRecipients

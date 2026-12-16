@@ -26,10 +26,9 @@ function isOwnedJob(job, userId) {
   return job && String(job.userId) === String(userId);
 }
 
-function safeCsv(value) {
-  let text = value == null ? '' : String(value);
-  if (/^\s*[=+\-@]/.test(text)) text = `'${text}`;
-  return `"${text.replace(/"/g, '""')}"`;
+function csvEmailField(value) {
+  const text = value == null ? '' : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
 async function hasAnotherActiveJob(userId, excludedJobId) {
@@ -419,14 +418,26 @@ router.get('/jobs/:id/results', authenticateToken, requireUser, requireVerifierE
 router.get('/jobs/:id/export', authenticateToken, requireUser, requireVerifierEntitlement, async (req, res) => {
   let cursor;
   try {
-    const job = await EmailVerificationJob.findById(req.params.id).select('userId').lean();
+    const job = await EmailVerificationJob.findById(req.params.id).select('userId status').lean();
     if (!isOwnedJob(job, req.user._id)) return res.status(404).json({ success: false, error: 'Verification job not found.' });
     const format = req.query.format || 'csv';
     if (!['csv', 'txt'].includes(format)) {
       return res.status(400).json({ success: false, error: 'Export format must be csv or txt.' });
     }
+    const classification = req.query.classification;
+    if (!['Valid', 'Invalid', 'Risky'].includes(classification)) {
+      return res.status(400).json({ success: false, error: 'Export classification must be Valid, Invalid, or Risky.' });
+    }
+    if (job.status !== 'Completed') {
+      return res.status(409).json({ success: false, error: 'Wait for verification to complete before exporting classified files.' });
+    }
+    const resultFilter = { jobId: req.params.id, userId: req.user._id, status: classification };
+    const exportCount = await EmailVerificationResult.countDocuments(resultFilter);
     res.setHeader('Content-Type', format === 'csv' ? 'text/csv; charset=utf-8' : 'text/plain; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="email-verification-results.${format}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${classification}.${format}"`);
+    res.setHeader('X-Export-Count', String(exportCount));
+    res.setHeader('Access-Control-Expose-Headers', 'X-Export-Count');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     const write = async (chunk) => {
       if (res.destroyed) throw new Error('Export client disconnected.');
       if (res.write(chunk)) return;
@@ -445,19 +456,17 @@ router.get('/jobs/:id/export', authenticateToken, requireUser, requireVerifierEn
         if (res.destroyed) onClose();
       });
     };
-    if (format === 'csv') {
-      await write('email\r\n');
-    }
-    cursor = EmailVerificationResult.find({ jobId: req.params.id, userId: req.user._id })
+    cursor = EmailVerificationResult.find(resultFilter)
+      .select('originalEmail email')
       .sort({ _id: 1 })
       .lean()
       .cursor();
     for await (const result of cursor) {
-      const email = String(result.originalEmail || '').replace(/[\r\n\t]/g, '').trim();
+      const email = String(result.originalEmail || result.email || '').replace(/[\r\n\t]/g, '').trim();
       if (format === 'txt') {
-        await write(`${email}\r\n`);
+        await write(`${email}\n`);
       } else {
-        await write(`${safeCsv(email)}\r\n`);
+        await write(`${csvEmailField(email)}\n`);
       }
     }
     return res.end();

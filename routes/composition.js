@@ -21,6 +21,25 @@ function getFailedRecipients(job) {
   return [...recipients.values()];
 }
 
+function writeResponseChunk(res, chunk) {
+  if (res.destroyed) return Promise.reject(new Error('Export client disconnected.'));
+  if (res.write(chunk)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      res.removeListener('drain', onDrain);
+      res.removeListener('close', onClose);
+      res.removeListener('error', onError);
+    };
+    const onDrain = () => { cleanup(); resolve(); };
+    const onClose = () => { cleanup(); reject(new Error('Export client disconnected.')); };
+    const onError = (error) => { cleanup(); reject(error); };
+    res.once('drain', onDrain);
+    res.once('close', onClose);
+    res.once('error', onError);
+    if (res.destroyed) onClose();
+  });
+}
+
 async function findEmailJobForRecipientActions(jobId, userId) {
   const query = { _id: jobId, userId, channel: 'email' };
   const metadata = await SendingJob.findOne(query).select('_id userId channel recipientStorageVersion');
@@ -154,62 +173,129 @@ router.get('/sending-jobs/:id/recipients', authenticateToken, requireUser, async
 });
 
 router.get('/sending-jobs/:id/failed-recipients', authenticateToken, requireUser, async (req, res) => {
-  const job = await findEmailJobForRecipientActions(req.params.id, req.user._id);
-  if (!job) return res.status(404).json({ success: false, error: 'Email sending job not found' });
-  let recipients;
-  if (job.recipientStorageVersion === 2) {
-    const records = await SendingRecipient.find({
+  try {
+    const job = await findEmailJobForRecipientActions(req.params.id, req.user._id);
+    if (!job) return res.status(404).json({ success: false, error: 'Email sending job not found' });
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+    const limit = Math.min(250, Math.max(1, Math.floor(Number(req.query.limit) || 100)));
+    let recipients;
+    let count;
+    if (job.recipientStorageVersion === 2) {
+      const query = {
+        jobId: job._id,
+        userId: req.user._id,
+        channel: 'email',
+        status: 'Failed',
+        failedRecipientCleared: { $ne: true },
+      };
+      const [records, total] = await Promise.all([
+        SendingRecipient.find(query)
+          .sort({ recipientOrdinal: 1 })
+          .skip((page - 1) * limit)
+          .limit(limit)
+          .select('recipient')
+          .lean(),
+        SendingRecipient.countDocuments(query),
+      ]);
+      recipients = records.map(item => String(item.recipient || '').trim()).filter(Boolean);
+      count = total;
+    } else {
+      const allRecipients = getFailedRecipients(job);
+      count = allRecipients.length;
+      recipients = allRecipients.slice((page - 1) * limit, page * limit);
+    }
+    return res.json({
+      success: true,
       jobId: job._id,
-      status: 'Failed',
-      failedRecipientCleared: { $ne: true },
-    }).sort({ recipientOrdinal: 1 }).select('recipient recipientKey').lean();
-    recipients = [...new Map(records.map(item => [String(item.recipientKey || item.recipient).toLowerCase(), item.recipient])).values()];
-  } else {
-    recipients = getFailedRecipients(job);
+      recipients,
+      count,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(count / limit)),
+    });
+  } catch (error) {
+    console.error('[Sending Jobs] Failed to load failed recipients:', error);
+    return res.status(500).json({ success: false, error: 'Unable to load failed recipients.' });
   }
-  res.json({ success: true, jobId: job._id, recipients, count: recipients.length });
 });
 
 router.get('/sending-jobs/:id/failed-recipients.txt', authenticateToken, requireUser, async (req, res) => {
-  const job = await findEmailJobForRecipientActions(req.params.id, req.user._id);
-  if (!job) return res.status(404).json({ success: false, error: 'Email sending job not found' });
-  let recipients;
-  if (job.recipientStorageVersion === 2) {
-    const records = await SendingRecipient.find({
+  let cursor;
+  try {
+    const job = await findEmailJobForRecipientActions(req.params.id, req.user._id);
+    if (!job) return res.status(404).json({ success: false, error: 'Email sending job not found' });
+    const failedQuery = {
       jobId: job._id,
+      userId: req.user._id,
+      channel: 'email',
       status: 'Failed',
       failedRecipientCleared: { $ne: true },
-    }).sort({ recipientOrdinal: 1 }).select('recipient recipientKey').lean();
-    recipients = [...new Map(records.map(item => [String(item.recipientKey || item.recipient).toLowerCase(), item.recipient])).values()];
-  } else {
-    recipients = getFailedRecipients(job);
+    };
+    const legacyRecipients = job.recipientStorageVersion === 2 ? null : getFailedRecipients(job);
+    const exportCount = job.recipientStorageVersion === 2
+      ? await SendingRecipient.countDocuments(failedQuery)
+      : legacyRecipients.length;
+    res.setHeader('X-Failed-Recipient-Count', String(exportCount));
+    const exposedHeaders = String(res.getHeader('Access-Control-Expose-Headers') || '')
+      .split(',')
+      .map(header => header.trim())
+      .filter(Boolean);
+    if (!exposedHeaders.some(header => header.toLowerCase() === 'x-failed-recipient-count')) {
+      exposedHeaders.push('X-Failed-Recipient-Count');
+    }
+    res.setHeader('Access-Control-Expose-Headers', exposedHeaders.join(', '));
+    res.type('text/plain; charset=utf-8').attachment(`failed-recipients-${job._id}.txt`);
+    if (job.recipientStorageVersion === 2) {
+      cursor = SendingRecipient.find(failedQuery)
+        .sort({ recipientOrdinal: 1 })
+        .select('recipient')
+        .lean()
+        .cursor();
+      for await (const item of cursor) {
+        const address = String(item.recipient || '').replace(/[\r\n]/g, '').trim();
+        if (address) await writeResponseChunk(res, `${address}\n`);
+      }
+    } else {
+      for (const address of legacyRecipients) {
+        await writeResponseChunk(res, `${address}\n`);
+      }
+    }
+    return res.end();
+  } catch (error) {
+    if (cursor) await cursor.close().catch(() => {});
+    if (res.destroyed) return;
+    console.error('[Sending Jobs] Failed to export failed recipients:', error);
+    if (!res.headersSent) return res.status(500).json({ success: false, error: 'Unable to export failed recipients.' });
+    return res.destroy();
   }
-  const contents = recipients.length ? `${recipients.join('\n')}\n` : '';
-  res.type('text/plain').attachment(`failed-recipients-${job._id}.txt`).send(contents);
 });
 
 router.post('/sending-jobs/:id/failed-recipients/clear', authenticateToken, requireUser, async (req, res) => {
-  const job = await findEmailJobForRecipientActions(req.params.id, req.user._id);
-  if (!job) return res.status(404).json({ success: false, error: 'Email sending job not found' });
-  let recipients = [];
-  if (job.recipientStorageVersion === 2) {
-    await SendingRecipient.updateMany(
-      { jobId: job._id, status: 'Failed' },
-      { $set: { failedRecipientCleared: true } },
-    );
-  } else {
-    await SendingJob.updateOne(
-      { _id: job._id, userId: req.user._id, channel: 'email' },
-      { $set: { 'recipients.$[recipient].failedRecipientCleared': true } },
-      { arrayFilters: [{ 'recipient.status': 'Failed' }] },
-    );
+  try {
+    const job = await findEmailJobForRecipientActions(req.params.id, req.user._id);
+    if (!job) return res.status(404).json({ success: false, error: 'Email sending job not found' });
+    if (job.recipientStorageVersion === 2) {
+      await SendingRecipient.updateMany(
+        { jobId: job._id, userId: req.user._id, channel: 'email', status: 'Failed' },
+        { $set: { failedRecipientCleared: true } },
+      );
+    } else {
+      await SendingJob.updateOne(
+        { _id: job._id, userId: req.user._id, channel: 'email' },
+        { $set: { 'recipients.$[recipient].failedRecipientCleared': true } },
+        { arrayFilters: [{ 'recipient.status': 'Failed' }] },
+      );
+    }
+    req.app.get('io')?.to(String(job.userId)).emit('email-failed-recipients-cleared', {
+      jobId: String(job._id),
+      recipients: [],
+      count: 0,
+    });
+    return res.json({ success: true, jobId: job._id, recipients: [], count: 0 });
+  } catch (error) {
+    console.error('[Sending Jobs] Failed to clear failed recipients:', error);
+    return res.status(500).json({ success: false, error: 'Unable to clear failed recipients.' });
   }
-  req.app.get('io')?.to(String(job.userId)).emit('email-failed-recipients-cleared', {
-    jobId: String(job._id),
-    recipients,
-    count: recipients.length,
-  });
-  res.json({ success: true, jobId: job._id, recipients, count: recipients.length });
 });
 
 router.post('/sending-jobs/:id/cancel', authenticateToken, requireUser, async (req, res) => {

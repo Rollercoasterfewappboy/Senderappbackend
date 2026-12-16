@@ -56,7 +56,10 @@ const cloudinary = require('cloudinary');
 const crypto = require('crypto');
 const SendingJob = require('../models/SendingJob.js');
 const { startSendingJob, cancelSendingJob } = require('../services/sendingJobs.js');
-const { createRecipientsForJob } = require('../services/sendingRecipients.js');
+const {
+  clearPriorActiveEmailFailures,
+  createRecipientsForJob,
+} = require('../services/sendingRecipients.js');
 const { DEFAULT_SMTP_CONFIG, normalizeSmtpConfig } = require('../utils/smtpConfiguration.js');
 const {
   SENDER_PRODUCT_ID,
@@ -753,6 +756,7 @@ router.post('/send', authenticateToken, requireUser, requireSenderLicense, requi
       );
       throw error;
     }
+    await clearPriorActiveEmailFailures(userId, job._id);
     await startSendingJob(job._id);
     return res.status(202).json({ success: true, queued: true, jobId: job._id, status: job.status, operationState: job.operationState, total: totalRecipients });
     }
@@ -1395,6 +1399,7 @@ router.post('/send-bulk', authenticateToken, requireUser, requireSenderLicense, 
           );
           throw error;
         }
+        await clearPriorActiveEmailFailures(userId, job._id);
         await startSendingJob(job._id);
         return res.status(202).json({ success: true, queued: true, jobId: job._id, status: job.status, operationState: job.operationState, total: totalRecipients });
       }

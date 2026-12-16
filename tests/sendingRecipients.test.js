@@ -7,6 +7,7 @@ const require = createRequire(import.meta.url);
 const SendingJob = require('../models/SendingJob.js');
 const SendingRecipient = require('../models/SendingRecipient.js');
 const {
+  clearPriorActiveEmailFailures,
   createRecipientsForJob,
   migrateLegacyEmailJob,
 } = require('../services/sendingRecipients.js');
@@ -28,6 +29,79 @@ afterAll(async () => {
 });
 
 describe('legacy email recipient migration', () => {
+  it('resets prior active email failures without deleting campaign history or touching the new job', async () => {
+    const userId = new mongoose.Types.ObjectId();
+    const legacyJob = await SendingJob.create({
+      userId,
+      channel: 'email',
+      status: 'Completed',
+      payload: { subject: 'Legacy history' },
+      recipients: [
+        { recipient: 'legacy-failed@example.com', status: 'Failed', attempts: 2, error: 'Rejected' },
+        { recipient: 'legacy-sent@example.com', status: 'Accepted', attempts: 1 },
+      ],
+    });
+    const oldNormalizedJob = await SendingJob.create({
+      userId,
+      channel: 'email',
+      status: 'Completed',
+      recipientStorageVersion: 2,
+      recipientStorageState: 'Verified',
+      payload: { subject: 'Normalized history' },
+      recipients: [],
+    });
+    const newJob = await SendingJob.create({
+      userId,
+      channel: 'email',
+      status: 'Queued',
+      recipientStorageVersion: 2,
+      recipientStorageState: 'Ready',
+      payload: { subject: 'New campaign' },
+      recipients: [],
+    });
+    await SendingRecipient.create({
+      jobId: oldNormalizedJob._id,
+      userId,
+      channel: 'email',
+      recipient: 'normalized-failed@example.com',
+      recipientKey: 'normalized-failed@example.com',
+      recipientOrdinal: 0,
+      status: 'Failed',
+      attempts: 3,
+      error: 'Permanent rejection',
+    });
+    await SendingRecipient.create({
+      jobId: newJob._id,
+      userId,
+      channel: 'email',
+      recipient: 'new-campaign-failure@example.com',
+      recipientKey: 'new-campaign-failure@example.com',
+      recipientOrdinal: 0,
+      status: 'Failed',
+    });
+
+    const reset = await clearPriorActiveEmailFailures(userId, newJob._id);
+    const [persistedLegacy, oldNormalizedFailure, newCampaignFailure] = await Promise.all([
+      SendingJob.findById(legacyJob._id).lean(),
+      SendingRecipient.findOne({ jobId: oldNormalizedJob._id }).lean(),
+      SendingRecipient.findOne({ jobId: newJob._id }).lean(),
+    ]);
+
+    expect(reset).toEqual({ normalizedRecipients: 1, legacyRecipients: 1 });
+    expect(persistedLegacy.recipients).toMatchObject([
+      { recipient: 'legacy-failed@example.com', status: 'Failed', attempts: 2, error: 'Rejected', failedRecipientCleared: true },
+      { recipient: 'legacy-sent@example.com', status: 'Accepted', attempts: 1, failedRecipientCleared: false },
+    ]);
+    expect(oldNormalizedFailure).toMatchObject({
+      status: 'Failed',
+      attempts: 3,
+      error: 'Permanent rejection',
+      failedRecipientCleared: true,
+    });
+    expect(newCampaignFailure).toMatchObject({ status: 'Failed', failedRecipientCleared: false });
+    expect(await SendingJob.countDocuments({ userId })).toBe(3);
+  });
+
   it('migrates recipients in batches, merges case-insensitive duplicates, and retains source data', async () => {
     const userId = new mongoose.Types.ObjectId();
     const job = await SendingJob.create({

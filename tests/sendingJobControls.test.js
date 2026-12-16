@@ -179,6 +179,25 @@ describe('sending job controls', () => {
     expect(sendEmailWithProvider).toHaveBeenCalledTimes(2);
   }, 20000);
 
+  it('removes a cleared failed recipient from the active list when a retry is accepted', async () => {
+    const job = await createNormalizedEmailJob(['retry-cleared@example.com']);
+    await SendingRecipient.updateOne(
+      { jobId: job._id, recipient: 'retry-cleared@example.com' },
+      { $set: { status: 'Retrying', attempts: 1, failedRecipientCleared: true } },
+    );
+    await SendingJob.updateOne(
+      { _id: job._id },
+      { $set: { pendingCount: 0, retryingCount: 1 } },
+    );
+    sendEmailWithProvider.mockResolvedValue({ success: true, smtpSendMs: 1 });
+
+    await startSendingJob(job._id);
+    await waitForJob(job._id, current => current.operationState === 'Completed');
+    const recipient = await SendingRecipient.findOne({ jobId: job._id }).lean();
+
+    expect(recipient).toMatchObject({ status: 'Accepted', attempts: 2, failedRecipientCleared: false });
+  }, 20000);
+
   it('recovers interrupted normalized recipients as uncertain without resending them', async () => {
     const job = await createNormalizedEmailJob([
       'already-accepted@example.com',
