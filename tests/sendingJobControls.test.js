@@ -5,6 +5,7 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 
 const require = createRequire(import.meta.url);
 const SendingJob = require('../models/SendingJob.js');
+const SendingRecipient = require('../models/SendingRecipient.js');
 const SorterLicense = require('../models/SorterLicense.js');
 const EmailProvider = require('../models/EmailProvider.js');
 const {
@@ -18,9 +19,11 @@ const sendEmailWithProvider = vi.spyOn(emailSenders, 'sendEmailWithProvider');
 const {
   cancelSendingJob,
   pauseSendingJob,
+  recoverQueuedJobs,
   resumeSendingJob,
   startSendingJob,
 } = require('../services/sendingJobs.js');
+const { createRecipientsForJob } = require('../services/sendingRecipients.js');
 
 let mongoServer;
 let emailProviderLookup;
@@ -35,7 +38,7 @@ async function waitForJob(jobId, predicate, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const job = await SendingJob.findById(jobId);
-    if (job && predicate(job)) return job;
+    if (job && await predicate(job)) return job;
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   throw new Error(`Sending job ${jobId} did not reach the expected state`);
@@ -81,14 +84,26 @@ async function createEmailJob(recipients, threadCount = 1) {
   return job;
 }
 
+async function createNormalizedEmailJob(recipients, threadCount = 1) {
+  const job = await createEmailJob([], threadCount);
+  job.recipientStorageVersion = 2;
+  job.recipientStorageState = 'Ready';
+  job.totalRecipients = recipients.length;
+  job.pendingCount = recipients.length;
+  await job.save();
+  await createRecipientsForJob(job, recipients, { status: 'Queued' });
+  return job;
+}
+
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
+  mongoServer = await MongoMemoryServer.create({ instance: { launchTimeout: 30000 } });
   await mongoose.connect(mongoServer.getUri());
   emailProviderLookup = vi.spyOn(EmailProvider, 'findOne');
-});
+}, 40000);
 
 afterEach(async () => {
   await SendingJob.deleteMany({});
+  await SendingRecipient.deleteMany({});
   await SorterLicense.deleteMany({});
   await EmailProvider.deleteMany({});
   vi.clearAllMocks();
@@ -101,6 +116,147 @@ afterAll(async () => {
 });
 
 describe('sending job controls', () => {
+  it('processes normalized recipients with accurate success and failure counters', async () => {
+    const job = await createNormalizedEmailJob([
+      'accepted@example.com',
+      'failed@example.com',
+      'second-accepted@example.com',
+    ], 2);
+    sendEmailWithProvider.mockImplementation(async ({ to }) => ({
+      success: to[0] !== 'failed@example.com',
+      error: to[0] === 'failed@example.com' ? 'Mailbox rejected' : undefined,
+      smtpSendMs: 1,
+    }));
+
+    await startSendingJob(job._id);
+    const completedJob = await waitForJob(job._id, current => current.operationState === 'Completed');
+    const recipients = await SendingRecipient.find({ jobId: job._id }).sort({ recipientOrdinal: 1 }).lean();
+
+    expect(recipients.map(item => item.status)).toEqual(['Accepted', 'Failed', 'Accepted']);
+    expect(completedJob).toMatchObject({
+      totalRecipients: 3,
+      successCount: 2,
+      failedCount: 1,
+      pendingCount: 0,
+      processingCount: 0,
+      unknownCount: 0,
+    });
+    expect(sendEmailWithProvider).toHaveBeenCalledTimes(3);
+  }, 20000);
+
+  it('counts normalized deferred retries once and then completes them', async () => {
+    const job = await createNormalizedEmailJob(['retry@example.com']);
+    emailProviderLookup.mockResolvedValue({
+      userId: job.userId,
+      provider: 'smtp',
+      smtp: [{
+        name: 'primary',
+        enabled: true,
+        host: 'smtp.example.com',
+        port: '587',
+        retryEnabled: true,
+        maxRetryAttempts: 1,
+      }],
+    });
+    const outcomes = [
+      { success: false, temporary: true, retryAfterMs: 400, error: 'Try again', smtpSendMs: 1 },
+      { success: true, smtpSendMs: 1 },
+    ];
+    sendEmailWithProvider.mockImplementation(async () => outcomes.shift());
+
+    await startSendingJob(job._id);
+    await waitForJob(job._id, async current => {
+      const recipient = await SendingRecipient.findOne({ jobId: job._id });
+      return recipient?.status === 'Deferred';
+    });
+    const deferredJob = await SendingJob.findById(job._id);
+    expect(deferredJob.deferredCount).toBe(1);
+
+    const completedJob = await waitForJob(job._id, current => current.operationState === 'Completed');
+    const recipient = await SendingRecipient.findOne({ jobId: job._id }).lean();
+    expect(recipient).toMatchObject({ status: 'Accepted', attempts: 2 });
+    expect(completedJob).toMatchObject({ deferredCount: 0, retryCount: 1, successCount: 1 });
+    expect(sendEmailWithProvider).toHaveBeenCalledTimes(2);
+  }, 20000);
+
+  it('recovers interrupted normalized recipients as uncertain without resending them', async () => {
+    const job = await createNormalizedEmailJob([
+      'already-accepted@example.com',
+      'smtp-outcome-unknown@example.com',
+      'pending@example.com',
+    ]);
+    job.recipientStorageState = 'Verified';
+    await job.save();
+    await SendingRecipient.updateOne(
+      { jobId: job._id, recipient: 'already-accepted@example.com' },
+      { $set: { status: 'Accepted', attempts: 1 } },
+    );
+    await SendingRecipient.updateOne(
+      { jobId: job._id, recipient: 'smtp-outcome-unknown@example.com' },
+      { $set: { status: 'Processing', attempts: 1 } },
+    );
+    await SendingJob.updateOne(
+      { _id: job._id },
+      { $set: { status: 'Processing', operationState: 'Sending', pendingCount: 1, processingCount: 1, successCount: 1 } },
+    );
+    sendEmailWithProvider.mockResolvedValue({ success: true, smtpSendMs: 1 });
+
+    await recoverQueuedJobs();
+    const completedJob = await waitForJob(job._id, current => current.operationState === 'Completed');
+    const recipients = await SendingRecipient.find({ jobId: job._id }).sort({ recipientOrdinal: 1 }).lean();
+
+    expect(recipients.map(item => item.status)).toEqual(['Accepted', 'Unknown', 'Accepted']);
+    expect(completedJob).toMatchObject({
+      successCount: 2,
+      unknownCount: 1,
+      pendingCount: 0,
+      processingCount: 0,
+    });
+    expect(sendEmailWithProvider).toHaveBeenCalledTimes(1);
+  }, 20000);
+
+  it('cancels normalized campaigns promptly while preserving active and unclaimed recipient outcomes', async () => {
+    const job = await createNormalizedEmailJob([
+      'active@example.com',
+      'pending-one@example.com',
+      'pending-two@example.com',
+    ]);
+    sendEmailWithProvider.mockImplementation(async ({ onSubmissionStarted, onSubmissionFinished, sendingControl }) => new Promise(resolve => {
+      let settled = false;
+      let unregisterCancellation = () => {};
+      const finish = result => {
+        if (settled) return;
+        settled = true;
+        unregisterCancellation();
+        onSubmissionFinished();
+        resolve(result);
+      };
+      onSubmissionStarted();
+      unregisterCancellation = sendingControl.onCancel(() => finish({
+        success: false,
+        errorCode: 'SENDING_CANCELLED',
+        error: 'SMTP operation cancelled',
+        smtpSendMs: 1,
+      }));
+    }));
+
+    await startSendingJob(job._id);
+    await waitForJob(job._id, () => sendEmailWithProvider.mock.calls.length === 1);
+    await cancelSendingJob(job._id);
+    const cancelledJob = await waitForJob(job._id, current => current.operationState === 'Cancelled');
+    const recipients = await SendingRecipient.find({ jobId: job._id }).sort({ recipientOrdinal: 1 }).lean();
+
+    expect(sendEmailWithProvider).toHaveBeenCalledTimes(1);
+    expect(recipients.map(item => item.status)).toEqual(['Uncertain', 'Cancelled', 'Cancelled']);
+    expect(cancelledJob).toMatchObject({
+      successCount: 0,
+      unknownCount: 1,
+      cancelledCount: 2,
+      pendingCount: 0,
+      processingCount: 0,
+    });
+  }, 20000);
+
   it('does not process a queued job after its Sender License is absent', async () => {
     const job = await createEmailJob(['blocked@example.com']);
     await SorterLicense.deleteMany({ redeemedBy: job.userId });
@@ -173,6 +329,37 @@ describe('sending job controls', () => {
     const cancelledJob = await waitForJob(job._id, current => current.operationState === 'Cancelled');
     expect(sendEmailWithProvider).toHaveBeenCalledTimes(1);
     expect(cancelledJob.recipients.map(recipient => recipient.status)).toEqual(['Accepted', 'Cancelled']);
+  });
+
+  it('aborts an active SMTP operation on cancellation and keeps its outcome uncertain', async () => {
+    let cancellationSignalled = false;
+    const job = await createEmailJob(['in-flight@example.com', 'pending@example.com']);
+    sendEmailWithProvider.mockImplementation(async ({ onSubmissionStarted, onSubmissionFinished, sendingControl }) => {
+      onSubmissionStarted();
+      return new Promise((resolve) => {
+        let unregisterCancellation = () => {};
+        unregisterCancellation = sendingControl.onCancel(() => {
+          cancellationSignalled = true;
+          unregisterCancellation();
+          onSubmissionFinished();
+          resolve({
+            success: false,
+            errorCode: 'SENDING_CANCELLED',
+            error: 'SMTP connection closed for cancellation.',
+            smtpSendMs: 1,
+          });
+        });
+      });
+    });
+
+    await startSendingJob(job._id);
+    await waitForJob(job._id, () => sendEmailWithProvider.mock.calls.length === 1);
+    await cancelSendingJob(job._id);
+    const cancelledJob = await waitForJob(job._id, current => current.status === 'Partially Cancelled');
+
+    expect(cancellationSignalled).toBe(true);
+    expect(sendEmailWithProvider).toHaveBeenCalledTimes(1);
+    expect(cancelledJob.recipients.map(recipient => recipient.status)).toEqual(['Uncertain', 'Cancelled']);
   });
 
   it('cancels a multithreaded job without assigning another recipient', async () => {

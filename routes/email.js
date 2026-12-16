@@ -56,6 +56,7 @@ const cloudinary = require('cloudinary');
 const crypto = require('crypto');
 const SendingJob = require('../models/SendingJob.js');
 const { startSendingJob, cancelSendingJob } = require('../services/sendingJobs.js');
+const { createRecipientsForJob } = require('../services/sendingRecipients.js');
 const { DEFAULT_SMTP_CONFIG, normalizeSmtpConfig } = require('../utils/smtpConfiguration.js');
 const {
   SENDER_PRODUCT_ID,
@@ -691,17 +692,20 @@ router.post('/send', authenticateToken, requireUser, requireSenderLicense, requi
       ...(typeof toValue === 'string' ? toValue.split(/,|\n/) : Array.isArray(toValue) ? toValue : []),
       ...(typeof bccValue === 'string' ? bccValue.split(/,|\n/) : Array.isArray(bccValue) ? bccValue : []),
     ].map(value => String(value).trim()).filter(value => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value));
-    const uniqueRecipients = [...new Map(recipients.map(recipient => [recipient.toLowerCase(), recipient])).values()];
-    if (uniqueRecipients.length === 0) return res.status(400).json({ success: false, error: 'At least one valid recipient email is required' });
+    if (recipients.length === 0) return res.status(400).json({ success: false, error: 'At least one valid recipient email is required' });
     if (req.body.idempotencyKey) {
-      const existing = await SendingJob.findOne({ userId, channel: 'email', idempotencyKey: req.body.idempotencyKey });
+      const existing = await SendingJob.findOne({ userId, channel: 'email', idempotencyKey: req.body.idempotencyKey })
+        .select('_id status operationState totalRecipients recipientStorageState');
+      if (existing && existing.recipientStorageState !== 'Ready') {
+        return res.status(409).json({ success: false, error: 'This send request is still being prepared or could not be completed. Start a new send request to retry.' });
+      }
       if (existing) return res.json({
         success: true,
         queued: true,
         jobId: existing._id,
         status: existing.status,
         operationState: existing.operationState,
-        total: existing.recipients.length,
+        total: existing.totalRecipients,
       });
     }
     const jobAttachments = (req.files || []).map(file => ({
@@ -716,6 +720,10 @@ router.post('/send', authenticateToken, requireUser, requireSenderLicense, requi
       status: 'Queued',
       smtpSettingsSnapshot,
       idempotencyKey: req.body.idempotencyKey || null,
+      recipientStorageVersion: 2,
+      recipientStorageState: 'Importing',
+      totalRecipients: 0,
+      pendingCount: 0,
       payload: {
         subject: req.body.subject || '',
         body: req.body.body || '',
@@ -727,10 +735,26 @@ router.post('/send', authenticateToken, requireUser, requireSenderLicense, requi
         fromEmail: req.body.fromEmail || null,
         attachments: jobAttachments,
       },
-      recipients: uniqueRecipients.map(recipient => ({ recipient, status: 'Queued' })),
     });
+    let totalRecipients;
+    try {
+      const importResult = await createRecipientsForJob(job, recipients, { status: 'Queued' });
+      totalRecipients = importResult.totalRecipients;
+      if (totalRecipients === 0) throw new Error('Recipient storage verification failed: no recipients were persisted.');
+      const ready = await SendingJob.updateOne(
+        { _id: job._id, recipientStorageState: 'Importing' },
+        { $set: { recipientStorageState: 'Ready', totalRecipients, pendingCount: totalRecipients } },
+      );
+      if (ready.modifiedCount !== 1) throw new Error('Unable to finalize recipient storage for this campaign.');
+    } catch (error) {
+      await SendingJob.updateOne(
+        { _id: job._id, recipientStorageState: 'Importing' },
+        { $set: { status: 'Failed', operationState: 'Failed', error: error.message, completedAt: new Date() } },
+      );
+      throw error;
+    }
     await startSendingJob(job._id);
-    return res.status(202).json({ success: true, queued: true, jobId: job._id, status: job.status, operationState: job.operationState, total: uniqueRecipients.length });
+    return res.status(202).json({ success: true, queued: true, jobId: job._id, status: job.status, operationState: job.operationState, total: totalRecipients });
     }
     const { to, bcc, subject, body, bodyPlainText, replyTo, fromName, fromEmail, bodyImage, ctaText, ctaLink, htmlAlignment, htmlMarginTop, htmlMarginBottom, subjectMode, fromNameSelectionMode, fromEmailSelectionMode, analysis } = req.body;
     const timezone = req.body.timezone || 'UTC';
@@ -1312,17 +1336,20 @@ router.post('/send-bulk', authenticateToken, requireUser, requireSenderLicense, 
     }
     if (Array.isArray(recipientsPayload) && recipientsPayload.length > 0) {
       const recipients = recipientsPayload.map(r => String(r.email || r.recipient || r).trim()).filter(r => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r));
-      const uniqueRecipients = [...new Map(recipients.map(recipient => [recipient.toLowerCase(), recipient])).values()];
-      if (uniqueRecipients.length > 0) {
+      if (recipients.length > 0) {
         if (req.body.idempotencyKey) {
-          const existing = await SendingJob.findOne({ userId, channel: 'email', idempotencyKey: req.body.idempotencyKey });
+          const existing = await SendingJob.findOne({ userId, channel: 'email', idempotencyKey: req.body.idempotencyKey })
+            .select('_id status operationState totalRecipients recipientStorageState');
+          if (existing && existing.recipientStorageState !== 'Ready') {
+            return res.status(409).json({ success: false, error: 'This send request is still being prepared or could not be completed. Start a new send request to retry.' });
+          }
           if (existing) return res.json({
             success: true,
             queued: true,
             jobId: existing._id,
             status: existing.status,
             operationState: existing.operationState,
-            total: existing.recipients.length,
+            total: existing.totalRecipients,
           });
         }
         const attachments = (req.files || []).map(file => ({
@@ -1337,6 +1364,10 @@ router.post('/send-bulk', authenticateToken, requireUser, requireSenderLicense, 
           status: 'Queued',
           smtpSettingsSnapshot,
           idempotencyKey: req.body.idempotencyKey || null,
+          recipientStorageVersion: 2,
+          recipientStorageState: 'Importing',
+          totalRecipients: 0,
+          pendingCount: 0,
           payload: {
             subject: req.body.subject || '',
             body: req.body.body || '',
@@ -1346,10 +1377,26 @@ router.post('/send-bulk', authenticateToken, requireUser, requireSenderLicense, 
             fromEmail: req.body.fromEmail || null,
             attachments,
           },
-          recipients: uniqueRecipients.map(recipient => ({ recipient, status: 'Queued' })),
         });
+        let totalRecipients;
+        try {
+          const importResult = await createRecipientsForJob(job, recipients, { status: 'Queued' });
+          totalRecipients = importResult.totalRecipients;
+          if (totalRecipients === 0) throw new Error('Recipient storage verification failed: no recipients were persisted.');
+          const ready = await SendingJob.updateOne(
+            { _id: job._id, recipientStorageState: 'Importing' },
+            { $set: { recipientStorageState: 'Ready', totalRecipients, pendingCount: totalRecipients } },
+          );
+          if (ready.modifiedCount !== 1) throw new Error('Unable to finalize recipient storage for this campaign.');
+        } catch (error) {
+          await SendingJob.updateOne(
+            { _id: job._id, recipientStorageState: 'Importing' },
+            { $set: { status: 'Failed', operationState: 'Failed', error: error.message, completedAt: new Date() } },
+          );
+          throw error;
+        }
         await startSendingJob(job._id);
-        return res.status(202).json({ success: true, queued: true, jobId: job._id, status: job.status, operationState: job.operationState, total: uniqueRecipients.length });
+        return res.status(202).json({ success: true, queued: true, jobId: job._id, status: job.status, operationState: job.operationState, total: totalRecipients });
       }
     }
     const { subject, body, bodyPlainText, recipients, replyTo, fromName, fromEmail, timezone = 'UTC' } = req.body;

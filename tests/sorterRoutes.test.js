@@ -120,10 +120,14 @@ describe('Email Sorter licensing and task APIs', () => {
     const otherRedeemed = await request.post('/sorter/license/redeem').set(auth(otherUserToken)).send({ key: otherKey });
     expect(otherRedeemed.status).toBe(200);
 
-    const created = await request.post('/sorter/jobs').set(auth(userToken)).send({ filename: '..\\contacts.csv' });
+    const createPayload = { filename: '..\\contacts.csv', clientRequestId: 'stable-create-request' };
+    const created = await request.post('/sorter/jobs').set(auth(userToken)).send(createPayload);
     expect(created.status).toBe(201);
     expect(created.body.job.filename).toBe('..contacts.csv');
     const jobId = created.body.job._id;
+    const createRetried = await request.post('/sorter/jobs').set(auth(userToken)).send(createPayload);
+    expect(createRetried.status).toBe(200);
+    expect(createRetried.body).toMatchObject({ reused: true, job: { _id: jobId } });
 
     const added = await request.post(`/sorter/jobs/${jobId}/records`).set(auth(userToken)).send({
       records: [
@@ -155,6 +159,17 @@ describe('Email Sorter licensing and task APIs', () => {
       duplicatesRemoved: 4,
       total: 3,
     });
+    const retriableBatch = {
+      batchId: 'stable-import-batch',
+      records: [
+        { email: 'batch@example.com', source: 'first-file.csv' },
+        { email: 'batch@example.com', source: 'first-file.csv' },
+      ],
+    };
+    const batchAdded = await request.post(`/sorter/jobs/${jobId}/records`).set(auth(userToken)).send(retriableBatch);
+    const batchReplayed = await request.post(`/sorter/jobs/${jobId}/records`).set(auth(userToken)).send(retriableBatch);
+    expect(batchAdded.body).toMatchObject({ accepted: 1, imported: 9, duplicatesRemoved: 5, total: 4 });
+    expect(batchReplayed.body).toMatchObject({ reused: true, imported: 9, duplicatesRemoved: 5, total: 4 });
 
     await SorterResult.updateOne(
       { jobId, email: 'alice@example.com' },
@@ -174,7 +189,7 @@ describe('Email Sorter licensing and task APIs', () => {
     expect(foreign.status).toBe(404);
     const results = await request.get(`/sorter/jobs/${jobId}/results`).set(auth(userToken));
     expect(results.status).toBe(200);
-    expect(results.body.results.map((item) => item.originalEmail)).toEqual(['Alice@Example.COM', 'broken value', 'not-an-email']);
+    expect(results.body.results.map((item) => item.originalEmail)).toEqual(['Alice@Example.COM', 'batch@example.com', 'broken value', 'not-an-email']);
     expect(results.body.results[0]).toMatchObject({
       providerCategory: 'Consumer mailbox provider',
       mxRecords: [{ exchange: 'gmail-smtp-in.l.google.com', priority: 5 }],
@@ -194,7 +209,7 @@ describe('Email Sorter licensing and task APIs', () => {
 
     const exported = await request.get(`/sorter/jobs/${jobId}/export?format=csv`).set(auth(userToken));
     expect(exported.status).toBe(200);
-    expect(exported.text.trim().split('\r\n')).toEqual(['Alice@Example.COM', 'not-an-email', 'broken value']);
+    expect(exported.text.trim().split('\r\n')).toEqual(['Alice@Example.COM', 'not-an-email', 'broken value', 'batch@example.com']);
     expect(exported.text).not.toContain('providerCategory');
     expect((await request.get(`/sorter/jobs/${jobId}/providers`).set(auth(otherUserToken))).status).toBe(404);
   });

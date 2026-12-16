@@ -8,6 +8,23 @@ const BATCH_SIZE = 250;
 const DNS_CONCURRENCY = 5;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
+function isTemporaryNetworkError(error) {
+  return ['EAI_AGAIN', 'ETIMEOUT', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ESERVFAIL', 'ECONNABORTED', 'ENETUNREACH']
+    .includes(error?.code)
+    || ['MongoNetworkError', 'MongoServerSelectionError', 'MongooseServerSelectionError'].includes(error?.name);
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function setNetworkStatus(jobId, status) {
+  await SorterJob.updateOne(
+    { _id: jobId, status: 'Processing' },
+    { $set: { networkStatus: status } },
+  );
+}
+
 async function reconcileJobProgress(job) {
   const grouped = await SorterResult.aggregate([
     { $match: { jobId: job._id } },
@@ -38,7 +55,8 @@ async function reconcileJobProgress(job) {
   await SorterJob.updateOne({ _id: job._id, status: 'Processing' }, { $set: progress });
 }
 
-async function lookupDomains(userId, domains) {
+async function lookupDomains(job, records, domains) {
+  const { userId } = job;
   const found = new Map();
   const cachedEntries = await SorterCache.find({
     userId,
@@ -53,8 +71,18 @@ async function lookupDomains(userId, domains) {
     const batch = uncached.slice(index, index + DNS_CONCURRENCY);
     const outcomes = await Promise.all(batch.map(async (domain) => {
       let outcome = await lookupDomainMx(domain);
-      if (outcome.dnsStatus === 'Temporary DNS Failure') {
-        await new Promise((resolve) => setTimeout(resolve, 250));
+      const domainRecords = records.filter((record) => record.domain === domain);
+      let completedRetries = domainRecords.reduce((highest, record) => Math.max(highest, record.networkRetryCount || 0), 0);
+      const maxRetries = Number.isInteger(job.maxRetryAttempts) ? job.maxRetryAttempts : 3;
+      const retryDelayMs = Number.isInteger(job.retryDelayMs) ? job.retryDelayMs : 500;
+      while (['Temporary DNS Failure', 'DNS Error'].includes(outcome.dnsStatus) && completedRetries < maxRetries) {
+        await SorterResult.updateMany(
+          { jobId: job._id, domain, status: 'Pending' },
+          { $inc: { networkRetryCount: 1 } },
+        );
+        completedRetries += 1;
+        await setNetworkStatus(job._id, 'Retrying');
+        await wait(Math.min(30000, retryDelayMs * (2 ** Math.min(completedRetries - 1, 5))));
         outcome = await lookupDomainMx(domain);
       }
       return outcome;
@@ -111,18 +139,19 @@ async function runSorterJob(jobId) {
       }
       if (job.status !== 'Processing') return;
 
+      await setNetworkStatus(jobId, 'Sorting');
       const records = await SorterResult.find({ jobId, status: 'Pending' }).sort({ _id: 1 }).limit(BATCH_SIZE).lean();
       if (!records.length) {
         const status = job.processed >= job.total ? 'Completed' : (job.processed ? 'Partially Completed' : 'Failed');
         await SorterJob.updateOne(
           { _id: jobId, status: 'Processing' },
-          { $set: { status, ...(status === 'Failed' ? { error: 'Some imported records were not available to process.' } : {}) } },
+          { $set: { status, networkStatus: null, ...(status === 'Failed' ? { error: 'Some imported records were not available to process.' } : {}) } },
         );
         return;
       }
 
       const domains = [...new Set(records.map((record) => record.domain).filter(Boolean))];
-      const domainResults = await lookupDomains(job.userId, domains);
+      const domainResults = await lookupDomains(job, records, domains);
       const operations = records.map((record) => {
         if (!record.domain) {
           return {
@@ -179,13 +208,21 @@ async function runSorterJob(jobId) {
           $set: { providerCounts: delta.providerCounts },
         },
       );
+      await setNetworkStatus(jobId, null);
     }
   } catch (error) {
     console.error('[Email Sorter] Job processing failed:', error);
-    await SorterJob.updateOne(
-      { _id: jobId, status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
-      { $set: { status: 'Failed', error: 'Sorter job failed while processing. Completed results remain saved.' } },
-    );
+    if (isTemporaryNetworkError(error)) {
+      await SorterJob.updateOne(
+        { _id: jobId, status: { $in: ['Processing', 'Pause Requested'] } },
+        { $set: { status: 'Paused', networkStatus: 'Reconnecting', error: 'Network interrupted. Saved results are preserved; resume continues with pending records.' } },
+      );
+    } else {
+      await SorterJob.updateOne(
+        { _id: jobId, status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
+        { $set: { status: 'Failed', networkStatus: null, error: 'Sorter job failed while processing. Completed results remain saved.' } },
+      );
+    }
   } finally {
     activeJobs.delete(jobKey);
   }
@@ -198,7 +235,7 @@ function startSorterJob(jobId) {
 async function recoverSorterJobs() {
   const result = await SorterJob.updateMany(
     { status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
-    { $set: { status: 'Paused', error: 'Interrupted by application restart; resume to continue.' } },
+    { $set: { status: 'Paused', networkStatus: 'Reconnecting', error: 'Interrupted by application restart; saved results are preserved and pending records can resume.' } },
   );
   return result.modifiedCount || 0;
 }

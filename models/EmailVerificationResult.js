@@ -12,6 +12,7 @@ const EmailVerificationResultSchema = new mongoose.Schema({
     default: 'Pending',
     index: true,
   },
+  networkRetryCount: { type: Number, default: 0 },
   provider: { type: String, default: null },
   providerCategory: { type: String, default: null },
   syntaxStatus: { type: String, enum: ['Valid', 'Invalid'], default: 'Invalid' },

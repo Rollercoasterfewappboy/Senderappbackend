@@ -12,6 +12,12 @@ const COUNTER_BY_STATUS = {
   Unknown: 'unknown',
 };
 
+function isTemporaryNetworkError(error) {
+  return ['EAI_AGAIN', 'ETIMEOUT', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ESERVFAIL', 'ECONNABORTED', 'ENETUNREACH']
+    .includes(error?.code)
+    || ['MongoNetworkError', 'MongoServerSelectionError', 'MongooseServerSelectionError'].includes(error?.name);
+}
+
 function pause(ms) {
   return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
 }
@@ -42,7 +48,24 @@ async function lookupBatchDomains(job, records, domainMemo) {
       const domain = domains[nextIndex];
       nextIndex += 1;
       await pause(job.delayMs);
-      domainMemo.set(domain, await lookupDomainMxWithRetry(domain));
+      const domainRecords = records.filter((record) => record.domain === domain);
+      const completedRetries = domainRecords.reduce((highest, record) => Math.max(highest, record.networkRetryCount || 0), 0);
+      const maxRetries = Number.isInteger(job.maxRetryAttempts) ? job.maxRetryAttempts : 3;
+      const retryDelayMs = Number.isInteger(job.retryDelayMs) ? job.retryDelayMs : 500;
+      domainMemo.set(domain, await lookupDomainMxWithRetry(domain, {
+        maxRetries: Math.max(0, maxRetries - completedRetries),
+        retryDelayMs,
+        onRetry: async () => {
+          await EmailVerificationResult.updateMany(
+            { jobId: job._id, domain, status: 'Pending' },
+            { $inc: { networkRetryCount: 1 } },
+          );
+          await EmailVerificationJob.updateOne(
+            { _id: job._id, status: 'Processing' },
+            { $set: { networkStatus: 'Retrying' } },
+          );
+        },
+      }));
     }
   });
   await Promise.all(workers);
@@ -69,6 +92,10 @@ async function runEmailVerificationJob(jobId) {
       }
       if (job.status !== 'Processing') return;
 
+      await EmailVerificationJob.updateOne(
+        { _id: jobId, status: 'Processing' },
+        { $set: { networkStatus: 'Verifying' } },
+      );
       const records = await EmailVerificationResult.find({ jobId, status: 'Pending' })
         .sort({ _id: 1 })
         .limit(BATCH_SIZE)
@@ -76,7 +103,7 @@ async function runEmailVerificationJob(jobId) {
       if (!records.length) {
         await EmailVerificationJob.updateOne(
           { _id: jobId, status: 'Processing' },
-          { $set: { status: job.processed >= job.total ? 'Completed' : 'Failed' } },
+          { $set: { status: job.processed >= job.total ? 'Completed' : 'Failed', networkStatus: null } },
         );
         return;
       }
@@ -108,13 +135,24 @@ async function runEmailVerificationJob(jobId) {
         { _id: jobId, status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
         { $inc: delta },
       );
+      await EmailVerificationJob.updateOne(
+        { _id: jobId, status: 'Processing' },
+        { $set: { networkStatus: null } },
+      );
     }
   } catch (error) {
     console.error('[Advanced Email Verifier] Job processing failed:', error);
-    await EmailVerificationJob.updateOne(
-      { _id: jobId, status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
-      { $set: { status: 'Failed', error: 'Verification job failed. Saved results are available; resume to retry pending records.' } },
-    );
+    if (isTemporaryNetworkError(error)) {
+      await EmailVerificationJob.updateOne(
+        { _id: jobId, status: { $in: ['Processing', 'Pause Requested'] } },
+        { $set: { status: 'Paused', networkStatus: 'Reconnecting', error: 'Network interrupted. Saved results are preserved; resume continues with pending addresses.' } },
+      );
+    } else {
+      await EmailVerificationJob.updateOne(
+        { _id: jobId, status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
+        { $set: { status: 'Failed', networkStatus: null, error: 'Verification job failed. Saved results are available; resume to retry pending addresses.' } },
+      );
+    }
   } finally {
     activeJobs.delete(jobKey);
   }
@@ -127,7 +165,7 @@ function startEmailVerificationJob(jobId) {
 async function recoverEmailVerificationJobs() {
   const result = await EmailVerificationJob.updateMany(
     { status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
-    { $set: { status: 'Paused', error: 'Interrupted by application restart; resume to continue.' } },
+    { $set: { status: 'Paused', networkStatus: 'Reconnecting', error: 'Interrupted by application restart; saved results are preserved and pending addresses can resume.' } },
   );
   return result.modifiedCount || 0;
 }

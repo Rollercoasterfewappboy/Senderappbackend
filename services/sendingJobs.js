@@ -1,4 +1,6 @@
 const SendingJob = require('../models/SendingJob.js');
+const SendingRecipient = require('../models/SendingRecipient.js');
+const { getRecipientKey, getStatusCounters } = require('./sendingRecipients.js');
 const EmailProvider = require('../models/EmailProvider.js');
 const SmsProvider = require('../models/SmsProvider.js');
 const EmailLog = require('../models/EmailLog.js');
@@ -14,6 +16,7 @@ const { findActiveGlobalLicense } = require('./globalLicensing.js');
 
 const activeJobs = new Set();
 const activeJobRuns = new Map();
+const normalizedRecipientJobs = new Set();
 const jobControls = new Map();
 let activeWorkerCount = 0;
 const globalWorkerWaiters = [];
@@ -31,6 +34,29 @@ function setSendingJobIo(io) {
 }
 
 function getJobProgress(job) {
+  if (job.recipientStorageVersion === 2) {
+    const total = Number(job.totalRecipients) || 0;
+    const successful = Number(job.successCount) || 0;
+    const failed = Number(job.failedCount) || 0;
+    const pending = Number(job.pendingCount) || 0;
+    const processing = Number(job.processingCount) || 0;
+    const retrying = Number(job.retryingCount) || 0;
+    const deferred = Number(job.deferredCount) || 0;
+    const uncertain = Number(job.unknownCount) || 0;
+    const cancelled = Number(job.cancelledCount) || 0;
+    return {
+      total,
+      successful,
+      failed,
+      remaining: pending + processing + retrying + deferred,
+      pending,
+      processing,
+      retrying,
+      deferred,
+      uncertain,
+      cancelled,
+    };
+  }
   const successfulStatuses = job.channel === 'email'
     ? ['Accepted', 'Success']
     : ['Submitted', 'Delivered', 'Success'];
@@ -67,6 +93,7 @@ function emitJobProgress(job, eventType, recipient, extra = {}) {
   const workers = job.workers || [];
   const data = {
     jobId: String(job._id),
+    recipientStorageVersion: job.recipientStorageVersion || 1,
     ...progress,
     configuredThreads: job.configuredThreads || 1,
     activeThreads: workers.filter(worker => ['Active', 'Processing'].includes(worker.status)).length,
@@ -91,7 +118,7 @@ function emitJobProgress(job, eventType, recipient, extra = {}) {
     ...extra,
   };
 
-  if (eventType === 'start') {
+  if (eventType === 'start' && job.recipientStorageVersion !== 2) {
     data.recipients = (job.recipients || []).map(item => ({
       recipient: item.recipient,
       email: job.channel === 'email' ? item.recipient : undefined,
@@ -140,6 +167,7 @@ function getControlState(jobId, job) {
       finalizingSubmissions: 0,
       idleWaiters: new Set(),
       resumeWaiters: new Set(),
+      cancelWaiters: new Set(),
     };
     jobControls.set(key, control);
   }
@@ -222,6 +250,15 @@ function createSubmissionTracker(control) {
 function createSendingControl(control) {
   return {
     isPaused: () => control.paused,
+    isCancelled: () => control.cancelled,
+    onCancel: (handler) => {
+      if (control.cancelled) {
+        handler();
+        return () => {};
+      }
+      control.cancelWaiters.add(handler);
+      return () => control.cancelWaiters.delete(handler);
+    },
     onRunnable: () => transitionResumingJob(control.jobId, control),
     throwIfCancelled: () => {
       if (control.cancelled) {
@@ -310,7 +347,61 @@ async function acquireGlobalWorker(control) {
   };
 }
 
-async function updateRecipient(jobId, recipientAddress, { set = {}, inc = {}, push = {}, jobInc = {}, allowedStatuses, jobConditions = {} } = {}) {
+async function updateRecipient(jobId, recipientAddress, { set = {}, inc = {}, push = {}, jobInc = {}, allowedStatuses, jobConditions = {}, recipientStorageVersion } = {}) {
+  const isNormalized = recipientStorageVersion === 2 || normalizedRecipientJobs.has(String(jobId));
+  if (isNormalized) {
+    if (Object.keys(jobConditions).length && !await SendingJob.exists({ _id: jobId, ...jobConditions })) return null;
+    const filter = {
+      jobId,
+      recipientKey: getRecipientKey('email', recipientAddress),
+    };
+    if (Array.isArray(allowedStatuses) && allowedStatuses.length > 0) {
+      filter.status = { $in: allowedStatuses };
+    }
+    const previousRecipient = await SendingRecipient.findOneAndUpdate(
+      filter,
+      {
+        ...(Object.keys(set).length ? { $set: set } : {}),
+        ...(Object.keys(inc).length ? { $inc: inc } : {}),
+        ...(Object.keys(push).length ? { $push: push } : {}),
+      },
+      { new: false },
+    );
+    if (!previousRecipient) return null;
+
+    const nextRecipient = previousRecipient.toObject();
+    Object.assign(nextRecipient, set);
+    for (const [field, amount] of Object.entries(inc)) {
+      nextRecipient[field] = (Number(nextRecipient[field]) || 0) + amount;
+    }
+    for (const [field, value] of Object.entries(push)) {
+      nextRecipient[field] = [...(nextRecipient[field] || []), value];
+    }
+
+    const counterDeltas = {};
+    for (const [field, amount] of Object.entries(getStatusCounters(previousRecipient.status))) {
+      counterDeltas[field] = (counterDeltas[field] || 0) - amount;
+    }
+    for (const [field, amount] of Object.entries(getStatusCounters(nextRecipient.status))) {
+      counterDeltas[field] = (counterDeltas[field] || 0) + amount;
+    }
+    for (const [field, amount] of Object.entries(jobInc)) {
+      counterDeltas[field] = (counterDeltas[field] || 0) + amount;
+    }
+    for (const [field, amount] of Object.entries(counterDeltas)) {
+      if (amount === 0) delete counterDeltas[field];
+    }
+
+    const updatedJob = await SendingJob.findOneAndUpdate(
+      { _id: jobId },
+      Object.keys(counterDeltas).length ? { $inc: counterDeltas } : {},
+      { new: true },
+    ).select('-recipients -payload -smtpSettingsSnapshot');
+    if (!updatedJob) return null;
+    updatedJob.recipients = [nextRecipient];
+    return updatedJob;
+  }
+
   const filter = { _id: jobId, 'recipients.recipient': recipientAddress, ...jobConditions };
   const recipientFilter = { 'recipient.recipient': recipientAddress };
   if (Array.isArray(allowedStatuses) && allowedStatuses.length > 0) {
@@ -325,7 +416,14 @@ async function updateRecipient(jobId, recipientAddress, { set = {}, inc = {}, pu
   const rootIncFields = Object.fromEntries(Object.entries(jobInc).map(([field, value]) => [field, value]));
   const allIncFields = { ...incFields, ...rootIncFields };
   if (Object.keys(allIncFields).length) update.$inc = allIncFields;
-  if (Object.keys(pushFields).length) update.$push = pushFields;
+  if (Object.keys(pushFields).length) {
+    update.$push = Object.fromEntries(Object.entries(pushFields).map(([field, value]) => [
+      field,
+      field === 'recipients.$[recipient].attemptHistory'
+        ? { $each: [value], $slice: -10 }
+        : value,
+    ]));
+  }
   const result = await SendingJob.updateOne({ ...filter }, update, { arrayFilters: [recipientFilter] });
   if (result.modifiedCount !== 1) return null;
   return SendingJob.findById(jobId);
@@ -339,10 +437,138 @@ async function updateWorkerState(jobId, workerId, updates) {
   }, {
     arrayFilters: [{ 'worker.workerId': workerId }],
   });
-  let job = await SendingJob.findById(jobId);
+  let job = await loadEmailJobForProcessing(jobId);
   if (!job) return null;
   job.activeThreads = (job.workers || []).filter(worker => ['Active', 'Processing'].includes(worker.status)).length;
   return job;
+}
+
+async function loadEmailJobForProcessing(jobId) {
+  const metadata = await SendingJob.findById(jobId).select('recipientStorageVersion').lean();
+  if (!metadata) return null;
+  const query = SendingJob.findById(jobId);
+  if (metadata.recipientStorageVersion === 2) query.select('-recipients');
+  return query;
+}
+
+async function resolveNormalizedRecipients(jobId, { pendingStatus, processingStatus, error }) {
+  const now = new Date();
+  await Promise.all([
+    SendingRecipient.updateMany(
+      { jobId, status: { $in: ['Pending', 'Queued', 'Retrying', 'Deferred'] } },
+      { $set: { status: pendingStatus, error, processedAt: now, nextAttemptAt: null } },
+    ),
+    SendingRecipient.updateMany(
+      { jobId, status: 'Processing' },
+      { $set: { status: processingStatus, error, processedAt: now, nextAttemptAt: null } },
+    ),
+  ]);
+}
+
+async function getNormalizedCounterSummary(jobId) {
+  const [summary] = await SendingRecipient.aggregate([
+    { $match: { jobId } },
+    {
+      $group: {
+        _id: null,
+        totalRecipients: { $sum: 1 },
+        processedCount: {
+          $sum: { $cond: [{ $in: ['$status', ['Pending', 'Queued']] }, 0, 1] },
+        },
+        pendingCount: { $sum: { $cond: [{ $in: ['$status', ['Pending', 'Queued']] }, 1, 0] } },
+        processingCount: { $sum: { $cond: [{ $eq: ['$status', 'Processing'] }, 1, 0] } },
+        retryingCount: { $sum: { $cond: [{ $eq: ['$status', 'Retrying'] }, 1, 0] } },
+        deferredCount: { $sum: { $cond: [{ $eq: ['$status', 'Deferred'] }, 1, 0] } },
+        successCount: { $sum: { $cond: [{ $in: ['$status', ['Accepted', 'Submitted', 'Delivered', 'Success']] }, 1, 0] } },
+        failedCount: { $sum: { $cond: [{ $eq: ['$status', 'Failed'] }, 1, 0] } },
+        unknownCount: { $sum: { $cond: [{ $in: ['$status', ['Unknown', 'Uncertain']] }, 1, 0] } },
+        cancelledCount: { $sum: { $cond: [{ $eq: ['$status', 'Cancelled'] }, 1, 0] } },
+        retryCount: { $sum: { $max: [0, { $subtract: ['$attempts', 1] }] } },
+      },
+    },
+  ]);
+  if (!summary) {
+    return {
+      totalRecipients: 0,
+      processedCount: 0,
+      pendingCount: 0,
+      processingCount: 0,
+      retryingCount: 0,
+      deferredCount: 0,
+      successCount: 0,
+      failedCount: 0,
+      unknownCount: 0,
+      cancelledCount: 0,
+      retryCount: 0,
+    };
+  }
+  const { _id, ...counts } = summary;
+  return counts;
+}
+
+async function getNextNormalizedRecipient(jobId, workerId, control) {
+  const retryableStatuses = ['Retrying', 'Deferred'];
+  while (!control.cancelled) {
+    const now = new Date();
+    let candidate = await SendingRecipient.findOne({ jobId, status: 'Queued' })
+      .sort({ recipientOrdinal: 1 })
+      .select('_id status recipient recipientKey recipientOrdinal attempts')
+      .lean();
+    if (!candidate) {
+      candidate = await SendingRecipient.findOne({ jobId, status: 'Pending' })
+        .sort({ recipientOrdinal: 1 })
+        .select('_id status recipient recipientKey recipientOrdinal attempts')
+        .lean();
+    }
+    if (!candidate) {
+      candidate = await SendingRecipient.findOne({
+        jobId,
+        status: { $in: retryableStatuses },
+        $or: [{ nextAttemptAt: null }, { nextAttemptAt: { $lte: now } }],
+      })
+        .sort({ nextAttemptAt: 1, recipientOrdinal: 1 })
+        .select('_id status recipient recipientKey recipientOrdinal attempts')
+        .lean();
+    }
+
+    if (candidate) {
+      const previousRecipient = await SendingRecipient.findOneAndUpdate(
+        { _id: candidate._id, status: candidate.status },
+        { $set: { status: 'Processing', workerId, nextAttemptAt: null }, $inc: { attempts: 1 } },
+        { new: false },
+      );
+      if (!previousRecipient) continue;
+      const counterDeltas = { processingCount: 1 };
+      for (const [field, count] of Object.entries(getStatusCounters(previousRecipient.status))) {
+        counterDeltas[field] = (counterDeltas[field] || 0) - count;
+      }
+      await SendingJob.updateOne({ _id: jobId }, { $inc: counterDeltas });
+      return {
+        ...previousRecipient.toObject(),
+        status: 'Processing',
+        workerId,
+        attempts: (previousRecipient.attempts || 0) + 1,
+        nextAttemptAt: null,
+      };
+    }
+
+    const outstanding = await SendingRecipient.exists({
+      jobId,
+      status: { $in: ['Pending', 'Queued', ...retryableStatuses, 'Processing'] },
+    });
+    if (!outstanding) return null;
+
+    let waitMs = 1000;
+    const nextRetry = await SendingRecipient.findOne({
+      jobId,
+      status: { $in: retryableStatuses },
+    }).sort({ nextAttemptAt: 1 }).select('nextAttemptAt').lean();
+    if (nextRetry?.nextAttemptAt) {
+      waitMs = Math.max(50, Math.min(1000, nextRetry.nextAttemptAt.getTime() - Date.now()));
+    }
+    if (!await waitWithSendingControl(waitMs, control)) return null;
+  }
+  return null;
 }
 
 function updateAdaptiveConcurrency(shared, succeeded) {
@@ -360,15 +586,27 @@ function updateAdaptiveConcurrency(shared, succeeded) {
 }
 
 async function finalizeJob(job) {
-  const processed = job.recipients || [];
-  const success = processed.filter(r => ['Accepted', 'Submitted', 'Delivered', 'Success'].includes(r.status)).length;
-  const failed = processed.filter(r => r.status === 'Failed').length;
-  const unknown = processed.filter(r => ['Unknown', 'Uncertain'].includes(r.status)).length;
-  const cancelled = processed.filter(r => r.status === 'Cancelled').length;
-
-  job.processedCount = processed.filter(r => r.status !== 'Pending' && r.status !== 'Queued').length;
-  job.deferredCount = processed.filter(r => r.status === 'Deferred').length;
-  job.retryCount = processed.reduce((total, recipient) => total + Math.max(0, (recipient.attempts || 0) - 1), 0);
+  let success;
+  let failed;
+  let unknown;
+  let cancelled;
+  if (job.recipientStorageVersion === 2) {
+    const counts = await getNormalizedCounterSummary(job._id);
+    Object.assign(job, counts);
+    success = job.successCount;
+    failed = job.failedCount;
+    unknown = job.unknownCount;
+    cancelled = job.cancelledCount;
+  } else {
+    const processed = job.recipients || [];
+    success = processed.filter(r => ['Accepted', 'Submitted', 'Delivered', 'Success'].includes(r.status)).length;
+    failed = processed.filter(r => r.status === 'Failed').length;
+    unknown = processed.filter(r => ['Unknown', 'Uncertain'].includes(r.status)).length;
+    cancelled = processed.filter(r => r.status === 'Cancelled').length;
+    job.processedCount = processed.filter(r => r.status !== 'Pending' && r.status !== 'Queued').length;
+    job.deferredCount = processed.filter(r => r.status === 'Deferred').length;
+    job.retryCount = processed.reduce((total, recipient) => total + Math.max(0, (recipient.attempts || 0) - 1), 0);
+  }
   job.successCount = success;
   job.failedCount = failed;
   job.unknownCount = unknown;
@@ -396,27 +634,36 @@ async function processEmailJob(jobId) {
   activeJobs.add(String(jobId));
   const workerIds = [];
   try {
-    let job = await SendingJob.findById(jobId);
+    let job = await loadEmailJobForProcessing(jobId);
     if (!job || ['Completed', 'Failed', 'Cancelled', 'Partially Cancelled'].includes(job.status)) return;
+    const normalizedRecipients = job.recipientStorageVersion === 2;
+    if (normalizedRecipients) normalizedRecipientJobs.add(String(jobId));
     const control = getControlState(jobId, job);
     control.jobId = jobId;
     await waitForControlResume(control);
-    job = await SendingJob.findById(jobId);
+    job = await loadEmailJobForProcessing(jobId);
     if (!job || ['Completed', 'Failed', 'Cancelled', 'Partially Cancelled'].includes(job.status)) return;
     if (control.cancelled || job.cancellationRequested) {
       job.status = 'Cancelled';
       job.cancelledAt = new Date();
-      for (const recipient of job.recipients) {
-        if (recipient.status === 'Processing') {
-          recipient.status = 'Unknown';
-          recipient.error = 'Sending was interrupted before its outcome could be confirmed.';
-          recipient.processedAt = new Date();
-        } else if (['Pending', 'Queued', 'Retrying', 'Deferred'].includes(recipient.status)) {
-          recipient.status = 'Cancelled';
-          recipient.processedAt = new Date();
+      if (normalizedRecipients) {
+        await resolveNormalizedRecipients(
+          jobId,
+          { pendingStatus: 'Cancelled', processingStatus: 'Uncertain', error: 'Sending was cancelled before completion.' },
+        );
+      } else {
+        for (const recipient of job.recipients) {
+          if (recipient.status === 'Processing') {
+            recipient.status = 'Unknown';
+            recipient.error = 'Sending was interrupted before its outcome could be confirmed.';
+            recipient.processedAt = new Date();
+          } else if (['Pending', 'Queued', 'Retrying', 'Deferred'].includes(recipient.status)) {
+            recipient.status = 'Cancelled';
+            recipient.processedAt = new Date();
+          }
         }
+        await job.save();
       }
-      await job.save();
       job = await finalizeJob(job);
       emitJobProgress(job, 'start');
       emitJobProgress(job, 'cancelled');
@@ -457,13 +704,21 @@ async function processEmailJob(jobId) {
 
     if (!providerDoc) {
       job.error = 'No email provider configured';
-      for (const recipient of job.recipients) {
-        if (isFinalRecipientStatus(recipient.status)) continue;
-        recipient.status = 'Failed';
-        recipient.error = job.error;
-        recipient.processedAt = new Date();
+      if (normalizedRecipients) {
+        await SendingRecipient.updateMany(
+          { jobId, status: { $nin: ['Accepted', 'Submitted', 'Delivered', 'Success', 'Failed', 'Unknown', 'Uncertain', 'Cancelled'] } },
+          { $set: { status: 'Failed', error: job.error, processedAt: new Date() } },
+        );
         await job.save();
-        emitJobProgress(job, 'progress', recipient);
+      } else {
+        for (const recipient of job.recipients) {
+          if (isFinalRecipientStatus(recipient.status)) continue;
+          recipient.status = 'Failed';
+          recipient.error = job.error;
+          recipient.processedAt = new Date();
+          await job.save();
+          emitJobProgress(job, 'progress', recipient);
+        }
       }
       await finalizeJob(job);
       emitJobProgress(job, 'complete');
@@ -481,11 +736,13 @@ async function processEmailJob(jobId) {
       accountConnections: new Map(),
       lastSubmissionAt: job.lastSubmissionAt || null,
     };
-    const initialRecipients = job.recipients.map(recipient => ({
-      recipient: recipient.recipient,
-      attempts: recipient.attempts || 0,
-      status: recipient.status,
-    }));
+    const initialRecipients = normalizedRecipients
+      ? []
+      : job.recipients.map(recipient => ({
+        recipient: recipient.recipient,
+        attempts: recipient.attempts || 0,
+        status: recipient.status,
+      }));
 
     let pendingRuntimeMetrics = {};
     let runtimeMetricsTimer = null;
@@ -500,7 +757,7 @@ async function processEmailJob(jobId) {
         pendingRuntimeMetrics = {};
         runtimeMetricsPromise = runtimeMetricsPromise.then(async () => {
           await SendingJob.updateOne({ _id: jobId }, { $set: updates });
-          const currentJob = await SendingJob.findById(jobId);
+          const currentJob = await loadEmailJobForProcessing(jobId);
           if (currentJob) emitJobProgress(currentJob, 'progress');
         }).catch(error => {
           console.error(`[Email Job] Failed to flush runtime metrics for ${jobId}:`, error.message);
@@ -537,7 +794,7 @@ async function processEmailJob(jobId) {
 
       try {
         await publishWorkerState(workerId, 'Active');
-        while (shared.nextRecipientIndex < initialRecipients.length) {
+        while (true) {
           if (!await waitForJobRunnable(jobId, control, workerId)) break;
           if (workerIndex >= shared.activeWorkerLimit) {
             await publishWorkerState(workerId, 'Waiting');
@@ -545,10 +802,18 @@ async function processEmailJob(jobId) {
             continue;
           }
 
-          const recipientIndex = shared.nextRecipientIndex++;
-          const recipient = initialRecipients[recipientIndex];
+          let recipientIndex;
+          let recipient;
+          if (normalizedRecipients) {
+            recipient = await getNextNormalizedRecipient(jobId, workerId, control);
+            if (!recipient) break;
+          } else {
+            recipientIndex = shared.nextRecipientIndex++;
+            recipient = initialRecipients[recipientIndex];
+            if (!recipient) break;
+          }
           if (!recipient || isFinalRecipientStatus(recipient.status)) continue;
-          if (recipient.status === 'Processing') {
+          if (recipient.status === 'Processing' && !normalizedRecipients) {
             const uncertainJob = await updateRecipient(jobId, recipient.recipient, {
               set: {
                 status: 'Uncertain',
@@ -562,14 +827,20 @@ async function processEmailJob(jobId) {
           }
 
           let attempt = recipient.attempts;
+          let normalizedClaimIsActive = normalizedRecipients;
           let completed = false;
           while (!completed) {
             if (!await waitForJobRunnable(jobId, control, workerId)) {
               const cancelledJob = await updateRecipient(jobId, recipient.recipient, {
                 set: { status: 'Cancelled', error: 'Sending was cancelled before this recipient was submitted.', processedAt: new Date() },
-                allowedStatuses: ['Pending', 'Queued', 'Retrying', 'Deferred'],
+                allowedStatuses: normalizedRecipients
+                  ? ['Processing']
+                  : ['Pending', 'Queued', 'Retrying', 'Deferred'],
               });
-              if (cancelledJob) emitJobProgress(cancelledJob, 'progress', recipient);
+              if (cancelledJob) {
+                const cancelledRecipient = { ...recipient, status: 'Cancelled', processedAt: new Date() };
+                emitJobProgress(cancelledJob, 'progress', cancelledRecipient);
+              }
               completed = true;
               break;
             }
@@ -584,27 +855,42 @@ async function processEmailJob(jobId) {
             let updatedJob;
             let finishedAt;
             let errorMessage;
+            let submissionStarted = false;
             const submissionTracker = createSubmissionTracker(control);
             try {
               const attemptStartedAt = new Date();
-              const processingJob = await updateRecipient(jobId, recipient.recipient, {
-                set: {
-                  status: 'Processing',
-                  error: null,
-                  workerId,
-                  nextAttemptAt: null,
-                },
-                inc: { attempts: 1 },
-                allowedStatuses: ['Pending', 'Queued', 'Retrying', 'Deferred'],
-                jobConditions: { pauseRequested: false, cancellationRequested: false },
-              });
+              const processingJob = normalizedRecipients && normalizedClaimIsActive
+                ? await loadEmailJobForProcessing(jobId)
+                : await updateRecipient(jobId, recipient.recipient, {
+                  set: {
+                    status: 'Processing',
+                    error: null,
+                    workerId,
+                    nextAttemptAt: null,
+                  },
+                  inc: { attempts: 1 },
+                  allowedStatuses: normalizedRecipients
+                    ? ['Retrying', 'Deferred']
+                    : ['Pending', 'Queued', 'Retrying', 'Deferred'],
+                  jobConditions: { pauseRequested: false, cancellationRequested: false },
+                });
               if (!processingJob) {
-                shared.nextRecipientIndex = Math.min(shared.nextRecipientIndex, recipientIndex);
-                completed = !control.paused && !control.cancelled;
+                if (!normalizedRecipients) {
+                  shared.nextRecipientIndex = Math.min(shared.nextRecipientIndex, recipientIndex);
+                  completed = !control.paused && !control.cancelled;
+                } else {
+                  completed = true;
+                }
                 continue;
               }
 
-              processingRecipient = processingJob.recipients.find(item => item.recipient === recipient.recipient);
+              processingRecipient = normalizedRecipients && normalizedClaimIsActive
+                ? recipient
+                : processingJob.recipients.find(item => item.recipient === recipient.recipient);
+              if (normalizedRecipients) {
+                normalizedClaimIsActive = true;
+                processingJob.recipients = [processingRecipient];
+              }
               attempt = processingRecipient.attempts;
               await publishWorkerState(workerId, 'Processing', processingRecipient);
               emitJobProgress(processingJob, 'progress', processingRecipient);
@@ -633,6 +919,7 @@ async function processEmailJob(jobId) {
                   fromEmail: jobContext.payload.fromEmail,
                   attachments: jobContext.payload.attachments || [],
                   workerId,
+                  transportScope: String(jobId),
                   sendingControl,
                   onConnectionChange: (count, accountKey) => {
                     shared.accountConnections.set(accountKey, count);
@@ -646,7 +933,10 @@ async function processEmailJob(jobId) {
                     shared.lastSubmissionAt = submittedAt;
                     publishRuntimeMetrics({ lastSubmissionAt: submittedAt });
                   },
-                  onSubmissionStarted: submissionTracker.started,
+                  onSubmissionStarted: () => {
+                    submissionStarted = true;
+                    submissionTracker.started();
+                  },
                   onSubmissionFinished: submissionTracker.finished,
                 });
               } finally {
@@ -661,8 +951,8 @@ async function processEmailJob(jobId) {
                 outcome = 'Accepted';
                 updateAdaptiveConcurrency(shared, true);
               } else if (result.errorCode === 'SENDING_CANCELLED') {
-                outcomeStatus = 'Cancelled';
-                outcome = 'Uncertain';
+                outcomeStatus = submissionStarted ? 'Uncertain' : 'Cancelled';
+                outcome = outcomeStatus;
               } else if (result.uncertain) {
                 outcomeStatus = 'Uncertain';
                 outcome = 'Uncertain';
@@ -714,7 +1004,13 @@ async function processEmailJob(jobId) {
             if (!processingRecipient) continue;
 
             if (retryDelayMs > 0) {
-              await SendingJob.updateOne({ _id: jobId }, { $inc: { retryCount: 1, deferredCount: result.retryAfterMs ? 1 : 0 } });
+              if (normalizedRecipients) normalizedClaimIsActive = false;
+              await SendingJob.updateOne(
+                { _id: jobId },
+                { $inc: normalizedRecipients
+                  ? { retryCount: 1 }
+                  : { retryCount: 1, deferredCount: result.retryAfterMs ? 1 : 0 } },
+              );
               if (updatedJob) {
                 const updatedRecipient = updatedJob.recipients.find(item => item.recipient === recipient.recipient);
                 await publishWorkerState(workerId, 'Retrying', updatedRecipient);
@@ -780,30 +1076,51 @@ async function processEmailJob(jobId) {
 
     await Promise.all(Array.from({ length: configuredThreads }, (_, index) => runWorker(index)));
     await flushRuntimeMetrics();
-    job = await SendingJob.findById(jobId);
+    job = await loadEmailJobForProcessing(jobId);
     if (!job) return;
     if (job.cancellationRequested) {
       job.cancelledAt = new Date();
-      for (const recipient of job.recipients) {
-        if (['Pending', 'Queued', 'Retrying', 'Deferred'].includes(recipient.status)) {
-          recipient.status = 'Cancelled';
-          recipient.processedAt = new Date();
-        } else if (recipient.status === 'Processing') {
-          recipient.status = 'Uncertain';
-          recipient.error = 'Sending was interrupted before its outcome could be confirmed.';
-          recipient.processedAt = new Date();
+      if (normalizedRecipients) {
+        await resolveNormalizedRecipients(jobId, {
+          pendingStatus: 'Cancelled',
+          processingStatus: 'Uncertain',
+          error: 'Sending was cancelled before completion.',
+        });
+      } else {
+        for (const recipient of job.recipients) {
+          if (['Pending', 'Queued', 'Retrying', 'Deferred'].includes(recipient.status)) {
+            recipient.status = 'Cancelled';
+            recipient.processedAt = new Date();
+          } else if (recipient.status === 'Processing') {
+            recipient.status = 'Uncertain';
+            recipient.error = 'Sending was interrupted before its outcome could be confirmed.';
+            recipient.processedAt = new Date();
+          }
         }
       }
     } else {
-      for (const recipient of job.recipients) {
-        if (['Pending', 'Queued', 'Retrying', 'Deferred'].includes(recipient.status)) {
-          recipient.status = 'Failed';
-          recipient.error = 'The worker exited before this recipient could be completed.';
-          recipient.processedAt = new Date();
-        } else if (recipient.status === 'Processing') {
-          recipient.status = 'Uncertain';
-          recipient.error = 'Sending was interrupted before its outcome could be confirmed.';
-          recipient.processedAt = new Date();
+      if (normalizedRecipients) {
+        await Promise.all([
+          SendingRecipient.updateMany(
+            { jobId, status: { $in: ['Pending', 'Queued', 'Retrying', 'Deferred'] } },
+            { $set: { status: 'Failed', error: 'The worker exited before this recipient could be completed.', processedAt: new Date() } },
+          ),
+          SendingRecipient.updateMany(
+            { jobId, status: 'Processing' },
+            { $set: { status: 'Uncertain', error: 'Sending was interrupted before its outcome could be confirmed.', processedAt: new Date() } },
+          ),
+        ]);
+      } else {
+        for (const recipient of job.recipients) {
+          if (['Pending', 'Queued', 'Retrying', 'Deferred'].includes(recipient.status)) {
+            recipient.status = 'Failed';
+            recipient.error = 'The worker exited before this recipient could be completed.';
+            recipient.processedAt = new Date();
+          } else if (recipient.status === 'Processing') {
+            recipient.status = 'Uncertain';
+            recipient.error = 'Sending was interrupted before its outcome could be confirmed.';
+            recipient.processedAt = new Date();
+          }
         }
       }
     }
@@ -815,6 +1132,7 @@ async function processEmailJob(jobId) {
     emitJobProgress(job, job.status === 'Cancelled' || job.status === 'Partially Cancelled' ? 'cancelled' : 'complete');
   } finally {
     activeJobs.delete(String(jobId));
+    normalizedRecipientJobs.delete(String(jobId));
     jobControls.delete(String(jobId));
   }
 }
@@ -930,7 +1248,13 @@ async function processSmsJob(jobId) {
 }
 
 async function startSendingJob(jobId) {
-  const job = await SendingJob.findById(jobId).select('userId channel status pauseRequested cancellationRequested');
+  const metadata = await SendingJob.findById(jobId)
+    .select('userId channel status pauseRequested cancellationRequested recipientStorageVersion')
+    .lean();
+  if (!metadata) return;
+  const job = metadata.channel === 'email'
+    ? await loadEmailJobForProcessing(jobId)
+    : await SendingJob.findById(jobId);
   if (!job || job.pauseRequested || ['Completed', 'Failed', 'Cancelled', 'Partially Cancelled'].includes(job.status)) return;
   const [globalLicense, activeSenderLicense] = await Promise.all([
     findActiveGlobalLicense(job.userId),
@@ -943,24 +1267,31 @@ async function startSendingJob(jobId) {
     }),
   ]);
   if (!globalLicense && !activeSenderLicense) {
-    const unlicensedJob = await SendingJob.findById(jobId);
+    const unlicensedJob = job.channel === 'email'
+      ? await loadEmailJobForProcessing(jobId)
+      : await SendingJob.findById(jobId);
     if (!unlicensedJob || ['Completed', 'Failed', 'Cancelled', 'Partially Cancelled'].includes(unlicensedJob.status)) return;
     const error = 'A valid Sender License is required to process email and SMS jobs.';
-    for (const recipient of unlicensedJob.recipients) {
-      if (isFinalRecipientStatus(recipient.status)) continue;
-      recipient.status = 'Failed';
-      recipient.error = error;
-      recipient.processedAt = new Date();
+    if (unlicensedJob.recipientStorageVersion === 2) {
+      await SendingRecipient.updateMany(
+        { jobId, status: { $nin: ['Accepted', 'Submitted', 'Delivered', 'Success', 'Failed', 'Unknown', 'Uncertain', 'Cancelled'] } },
+        { $set: { status: 'Failed', error, processedAt: new Date() } },
+      );
+    } else {
+      for (const recipient of unlicensedJob.recipients) {
+        if (isFinalRecipientStatus(recipient.status)) continue;
+        recipient.status = 'Failed';
+        recipient.error = error;
+        recipient.processedAt = new Date();
+      }
     }
-    unlicensedJob.status = 'Failed';
-    unlicensedJob.operationState = 'Failed';
     unlicensedJob.error = error;
-    unlicensedJob.completedAt = new Date();
     unlicensedJob.activeThreads = 0;
     unlicensedJob.currentConnections = 0;
     await unlicensedJob.save();
-    emitJobProgress(unlicensedJob, 'start');
-    emitJobProgress(unlicensedJob, 'complete');
+    const failedJob = await finalizeJob(unlicensedJob);
+    emitJobProgress(failedJob, 'start');
+    emitJobProgress(failedJob, 'complete');
     return;
   }
   const key = String(jobId);
@@ -1052,6 +1383,13 @@ async function cancelSendingJob(jobId) {
   control.paused = false;
   control.resuming = false;
   wakeControlWaiters(control);
+  for (const handler of [...control.cancelWaiters]) {
+    try {
+      handler();
+    } catch (error) {
+      console.error(`[Email Job] Failed to stop active operation for ${jobId}:`, error.message);
+    }
+  }
   const job = await SendingJob.findOneAndUpdate(
     { _id: jobId, operationState: { $nin: finalOperationStates }, status: { $nin: ['Completed', 'Failed', 'Cancelled', 'Partially Cancelled'] } },
     { $set: {
@@ -1073,8 +1411,42 @@ async function recoverQueuedJobs() {
   const jobs = await SendingJob.find({
     status: { $in: ['Pending', 'Queued', 'Processing', 'Cancellation Requested'] },
     pauseRequested: { $ne: true },
-  }).select('_id');
-  for (const job of jobs) await startSendingJob(job._id);
+  }).select('_id channel recipientStorageVersion recipientStorageState');
+  for (const job of jobs) {
+    if (job.channel === 'email' && job.recipientStorageVersion === 2) {
+      if (!['Ready', 'Verified'].includes(job.recipientStorageState)) {
+        await SendingJob.updateOne(
+          { _id: job._id, recipientStorageState: { $nin: ['Ready', 'Verified'] } },
+          {
+            $set: {
+              status: 'Failed',
+              operationState: 'Failed',
+              error: 'Campaign recipient import was interrupted before it could be verified.',
+              completedAt: new Date(),
+            },
+          },
+        );
+        continue;
+      }
+      const interruptedCount = await SendingRecipient.countDocuments({ jobId: job._id, status: 'Processing' });
+      if (interruptedCount > 0) {
+        await SendingRecipient.updateMany(
+          { jobId: job._id, status: 'Processing' },
+          {
+            $set: {
+              status: 'Unknown',
+              error: 'The application restarted while the SMTP outcome was being recorded.',
+              processedAt: new Date(),
+              workerId: null,
+            },
+          },
+        );
+      }
+      const counters = await getNormalizedCounterSummary(job._id);
+      await SendingJob.updateOne({ _id: job._id }, { $set: counters });
+    }
+    await startSendingJob(job._id);
+  }
 }
 
 module.exports = {

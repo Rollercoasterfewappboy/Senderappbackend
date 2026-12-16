@@ -172,4 +172,45 @@ describe('SMTP sending rate manager', () => {
     await expect(delayedSubmission).rejects.toMatchObject({ code: 'SENDING_CANCELLED' });
     expect(sendCount).toBe(0);
   });
+
+  it('wakes a worker waiting for an SMTP connection permit when cancellation is signalled', async () => {
+    let cancelWaiter;
+    let cancelled = false;
+    let releaseFirst;
+    const firstSend = new Promise((resolve) => { releaseFirst = resolve; });
+    const first = withSmtpRatePermit({
+      accountKey: 'cancelled-permit-test',
+      workerId: 'worker-1',
+      maxConnections: 1,
+    }, () => firstSend);
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    const control = {
+      isPaused: () => false,
+      throwIfCancelled() {
+        if (cancelled) {
+          const error = new Error('cancelled');
+          error.code = 'SENDING_CANCELLED';
+          throw error;
+        }
+      },
+      onCancel(handler) {
+        cancelWaiter = handler;
+        return () => {};
+      },
+    };
+    const waiting = withSmtpRatePermit({
+      accountKey: 'cancelled-permit-test',
+      workerId: 'worker-2',
+      maxConnections: 1,
+      control,
+    }, async () => {});
+    await new Promise(resolve => setTimeout(resolve, 10));
+    cancelled = true;
+    cancelWaiter();
+
+    await expect(waiting).rejects.toMatchObject({ code: 'SENDING_CANCELLED' });
+    releaseFirst();
+    await first;
+  });
 });

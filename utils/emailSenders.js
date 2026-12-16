@@ -29,9 +29,9 @@ const { getDelayMilliseconds, normalizeSmtpConfig } = require('./smtpConfigurati
 const smtpTransporters = new Map();
 const SMTP_TRANSPORT_IDLE_MS = 5 * 60 * 1000;
 
-function getSmtpTransport(providerDoc, smtp, config) {
+function getSmtpTransport(providerDoc, smtp, config, transportScope) {
   const accountId = String(smtp._id || `${smtp.host}:${smtp.port}:${smtp.username || ''}`);
-  const cacheKey = `${providerDoc._id}:${accountId}`;
+  const cacheKey = `${providerDoc._id}:${accountId}${transportScope ? `:${transportScope}` : ''}`;
   const fingerprint = crypto.createHash('sha256').update(JSON.stringify({
     ...config,
     maxConnections: Math.max(1, Math.min(30, Number(smtp.maxConcurrentConnections) || 1)),
@@ -52,6 +52,7 @@ function getSmtpTransport(providerDoc, smtp, config) {
         pool: true,
         maxConnections: Math.max(1, Math.min(30, Number(smtp.maxConcurrentConnections) || 1)),
         maxMessages: 100,
+        maxRequeues: 0,
       }),
       activeCalls: 0,
       idleTimer: null,
@@ -78,6 +79,58 @@ function getSmtpTransport(providerDoc, smtp, config) {
   }, SMTP_TRANSPORT_IDLE_MS);
   entry.idleTimer.unref?.();
   return { entry, cacheKey };
+}
+
+function abortSmtpTransport(cacheKey) {
+  const entry = smtpTransporters.get(cacheKey);
+  if (!entry) return;
+  clearTimeout(entry.idleTimer);
+  const activeConnections = Array.isArray(entry.transporter._connections)
+    ? [...entry.transporter._connections]
+    : [];
+  entry.transporter.close();
+  for (const connection of activeConnections) {
+    try {
+      const socket = connection.connection?._socket?.socket || connection.connection?._socket;
+      if (socket && !socket.destroyed) socket.destroy();
+      connection.close?.();
+    } catch (error) {
+      console.error('[emailSenders] Failed to close an SMTP connection during cancellation:', error.message);
+    }
+  }
+  smtpTransporters.delete(cacheKey);
+}
+
+function sendMailWithControl(entry, mailOptions, sendingControl, cacheKey) {
+  const sendPromise = entry.transporter.sendMail(mailOptions);
+  if (!sendingControl?.onCancel) return sendPromise;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let unregisterCancellation = () => {};
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      unregisterCancellation();
+      callback(value);
+    };
+    const onCancel = () => {
+      const error = new Error('Sending was cancelled');
+      error.code = 'SENDING_CANCELLED';
+      try {
+        abortSmtpTransport(cacheKey);
+      } catch (abortError) {
+        console.error('[emailSenders] Failed to abort SMTP transport cleanly:', abortError.message);
+      }
+      finish(reject, error);
+    };
+    unregisterCancellation = sendingControl.onCancel(onCancel) || unregisterCancellation;
+    if (settled) unregisterCancellation();
+    sendPromise.then(
+      result => finish(resolve, result),
+      error => finish(reject, error),
+    );
+  });
 }
 
 function closeSmtpTransports(providerId) {
@@ -422,7 +475,7 @@ function validateHtmlIntegrity(htmlContent) {
   return true;
 }
 
-async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, bodyPlainText, ctaText, ctaLink, replyTo, fromName, fromEmail, attachments, operationController, workerId, sendingControl, onConnectionChange, onSubmissionReserved, onSubmissionStarted, onSubmissionFinished }) {
+async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, bodyPlainText, ctaText, ctaLink, replyTo, fromName, fromEmail, attachments, operationController, workerId, transportScope, sendingControl, onConnectionChange, onSubmissionReserved, onSubmissionStarted, onSubmissionFinished }) {
   let smtpSendMs = 0;
   const console = {
     ...globalThis.console,
@@ -677,7 +730,8 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
           }
           // If requireAuth is false, do NOT set transportConfig.auth (Nodemailer will connect without AUTH)
 
-          const { entry, cacheKey } = getSmtpTransport(providerDoc, smtp, transportConfig);
+          const { entry, cacheKey } = getSmtpTransport(providerDoc, smtp, transportConfig, transportScope);
+          const accountKey = `${providerDoc._id}:${String(smtp._id || `${smtp.host}:${smtp.port}:${smtp.username || ''}`)}`;
           console.log('[emailSenders] Using SMTP transport:', {
             host: transportConfig.host,
             port: transportConfig.port,
@@ -739,7 +793,7 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
           let sendResult;
           try {
             sendResult = await withSmtpRatePermit({
-              accountKey: cacheKey,
+              accountKey,
               workerId,
               maxConnections: smtp.maxConcurrentConnections,
               delayScope: smtp.delayScope,
@@ -752,9 +806,10 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
               onSubmissionStarted,
               onSubmissionFinished,
             }, async () => {
+              sendingControl?.throwIfCancelled?.();
               const smtpStartedAt = Date.now();
               try {
-                return await entry.transporter.sendMail(mailOptions);
+                return await sendMailWithControl(entry, mailOptions, sendingControl, cacheKey);
               } finally {
                 smtpSendMs += Date.now() - smtpStartedAt;
               }
@@ -797,6 +852,7 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
             }
             return { success: true, smtpUsed: smtp.name, smtpSendMs };
           }
+          if (sendingControl?.isCancelled?.()) error.code = 'SENDING_CANCELLED';
           lastError = error;
           try {
             await SmtpLog.create({

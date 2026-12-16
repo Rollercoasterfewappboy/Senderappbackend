@@ -9,6 +9,15 @@ const SorterJobSchema = new mongoose.Schema({
     default: 'Pending',
     index: true,
   },
+  networkStatus: {
+    type: String,
+    enum: ['Sorting', 'Network Interrupted', 'Retrying', 'Reconnecting', 'Resuming', null],
+    default: null,
+  },
+  clientRequestId: { type: String, default: null },
+  importBatchIds: { type: [String], default: [] },
+  maxRetryAttempts: { type: Number, min: 0, max: 10, default: 3 },
+  retryDelayMs: { type: Number, min: 100, max: 30000, default: 500 },
   imported: { type: Number, default: 0 },
   duplicatesRemoved: { type: Number, default: 0 },
   total: { type: Number, default: 0 },
@@ -22,5 +31,9 @@ const SorterJobSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 SorterJobSchema.index({ userId: 1, createdAt: -1 });
+SorterJobSchema.index(
+  { userId: 1, clientRequestId: 1 },
+  { unique: true, partialFilterExpression: { clientRequestId: { $type: 'string' } } },
+);
 
 module.exports = mongoose.model('SorterJob', SorterJobSchema);

@@ -132,19 +132,35 @@ router.post('/jobs', authenticateToken, requireUser, requireVerifierEntitlement,
   try {
     const concurrency = Number(req.body?.concurrency ?? 2);
     const delayMs = Number(req.body?.delayMs ?? 250);
+    const maxRetryAttempts = Number(req.body?.maxRetryAttempts ?? 3);
+    const retryDelayMs = Number(req.body?.retryDelayMs ?? 500);
     if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 5
-      || !Number.isInteger(delayMs) || delayMs < 0 || delayMs > 2000) {
-      return res.status(400).json({ success: false, error: 'Concurrency must be 1–5 and delay must be 0–2000 ms.' });
+      || !Number.isInteger(delayMs) || delayMs < 0 || delayMs > 2000
+      || !Number.isInteger(maxRetryAttempts) || maxRetryAttempts < 0 || maxRetryAttempts > 10
+      || !Number.isInteger(retryDelayMs) || retryDelayMs < 100 || retryDelayMs > 30000) {
+      return res.status(400).json({ success: false, error: 'Concurrency must be 1–5, domain delay 0–2000 ms, retries 0–10, and retry delay 100–30000 ms.' });
     }
     const filename = String(req.body?.filename || '').replace(/[\\/\0]/g, '').slice(0, 180);
+    const clientRequestId = String(req.body?.clientRequestId || '').slice(0, 128) || null;
+    if (clientRequestId) {
+      const existing = await EmailVerificationJob.findOne({ userId: req.user._id, clientRequestId });
+      if (existing) return res.status(200).json({ success: true, job: existing, reused: true });
+    }
     const job = await EmailVerificationJob.create({
       userId: req.user._id,
       filename,
       concurrency,
       delayMs,
+      maxRetryAttempts,
+      retryDelayMs,
+      clientRequestId,
     });
     return res.status(201).json({ success: true, job });
   } catch (error) {
+    if (error.code === 11000 && req.body?.clientRequestId) {
+      const existing = await EmailVerificationJob.findOne({ userId: req.user._id, clientRequestId: req.body.clientRequestId });
+      if (existing) return res.status(200).json({ success: true, job: existing, reused: true });
+    }
     console.error('[Advanced Email Verifier] Failed to create job:', error);
     return res.status(500).json({ success: false, error: 'Unable to create verification job.' });
   }
@@ -159,6 +175,18 @@ router.post('/jobs/:id/records', authenticateToken, requireUser, requireVerifier
     const job = await EmailVerificationJob.findById(req.params.id);
     if (!isOwnedJob(job, req.user._id)) return res.status(404).json({ success: false, error: 'Verification job not found.' });
     if (job.status !== 'Pending') return res.status(409).json({ success: false, error: 'Records can only be added before verification starts.' });
+    const batchId = String(req.body?.batchId || '').slice(0, 128);
+    if (batchId && job.importBatchIds?.includes(batchId)) {
+      return res.json({
+        success: true,
+        accepted: 0,
+        duplicates: 0,
+        imported: job.imported,
+        duplicatesRemoved: job.duplicatesRemoved,
+        total: job.total,
+        reused: true,
+      });
+    }
 
     const normalized = new Map();
     let suppliedRecordCount = 0;
@@ -203,14 +231,31 @@ router.post('/jobs/:id/records', authenticateToken, requireUser, requireVerifier
     }
     const total = await EmailVerificationResult.countDocuments({ jobId: job._id });
     const duplicates = suppliedRecordCount - accepted;
-    const updatedJob = await EmailVerificationJob.findOneAndUpdate(
-      { _id: job._id, userId: req.user._id },
-      {
-        $inc: { imported: suppliedRecordCount, duplicatesRemoved: duplicates },
-        $set: { total },
-      },
+    const batchFilter = batchId ? { importBatchIds: { $ne: batchId } } : {};
+    const update = {
+      $inc: { imported: suppliedRecordCount, duplicatesRemoved: duplicates },
+      $set: { total },
+    };
+    if (batchId) update.$addToSet = { importBatchIds: batchId };
+    let updatedJob = await EmailVerificationJob.findOneAndUpdate(
+      { _id: job._id, userId: req.user._id, status: 'Pending', ...batchFilter },
+      update,
       { new: true },
     ).select('imported duplicatesRemoved total');
+    if (!updatedJob && batchId) {
+      updatedJob = await EmailVerificationJob.findOne({ _id: job._id, userId: req.user._id }).select('imported duplicatesRemoved total importBatchIds');
+      if (updatedJob?.importBatchIds.includes(batchId)) {
+        return res.json({
+          success: true,
+          accepted,
+          duplicates,
+          imported: updatedJob.imported,
+          duplicatesRemoved: updatedJob.duplicatesRemoved,
+          total: updatedJob.total,
+          reused: true,
+        });
+      }
+    }
     if (!updatedJob) return res.status(404).json({ success: false, error: 'Verification job not found.' });
     return res.json({
       success: true,
@@ -230,6 +275,7 @@ router.post('/jobs/:id/start', authenticateToken, requireUser, requireVerifierEn
   try {
     const job = await EmailVerificationJob.findById(req.params.id);
     if (!isOwnedJob(job, req.user._id)) return res.status(404).json({ success: false, error: 'Verification job not found.' });
+    if (job.status === 'Processing') return res.status(202).json({ success: true, job, reused: true });
     if (!['Pending', 'Paused', 'Failed'].includes(job.status)) {
       return res.status(409).json({ success: false, error: `A job in ${job.status} state cannot be started.` });
     }
@@ -239,7 +285,7 @@ router.post('/jobs/:id/start', authenticateToken, requireUser, requireVerifierEn
     }
     const started = await EmailVerificationJob.findOneAndUpdate(
       { _id: job._id, userId: req.user._id, status: job.status },
-      { $set: { status: 'Processing', error: null } },
+      { $set: { status: 'Processing', networkStatus: 'Resuming', error: null } },
       { new: true },
     );
     if (!started) return res.status(409).json({ success: false, error: 'Verification job changed state. Refresh and retry.' });
@@ -255,12 +301,18 @@ router.post('/verify', authenticateToken, requireUser, requireVerifierEntitlemen
   const email = normalizeEmailAddress(req.body?.email);
   if (!email.originalEmail) return res.status(400).json({ success: false, error: 'Enter an email address to verify.' });
   try {
+    const clientRequestId = String(req.body?.clientRequestId || '').slice(0, 128);
+    if (clientRequestId) {
+      const existing = await EmailVerificationJob.findOne({ userId: req.user._id, clientRequestId });
+      if (existing) return res.status(202).json({ success: true, job: existing, reused: true });
+    }
     if (await hasAnotherActiveJob(req.user._id)) {
       return res.status(409).json({ success: false, error: 'Finish or cancel the current verification before starting another job.' });
     }
     const job = await EmailVerificationJob.create({
       userId: req.user._id,
       filename: 'Single email verification',
+      clientRequestId: clientRequestId || null,
       imported: 1,
       total: 1,
     });
@@ -277,6 +329,13 @@ router.post('/verify', authenticateToken, requireUser, requireVerifierEntitlemen
     startEmailVerificationJob(started._id);
     return res.status(202).json({ success: true, job: started });
   } catch (error) {
+    if (error.code === 11000 && req.body?.clientRequestId) {
+      const existing = await EmailVerificationJob.findOne({
+        userId: req.user._id,
+        clientRequestId: String(req.body.clientRequestId).slice(0, 128),
+      });
+      if (existing) return res.status(202).json({ success: true, job: existing, reused: true });
+    }
     console.error('[Advanced Email Verifier] Single verification failed to start:', error);
     return res.status(500).json({ success: false, error: 'Unable to start single email verification.' });
   }
@@ -299,6 +358,9 @@ router.post('/jobs/:id/:action', authenticateToken, requireUser, requireVerifier
   try {
     const job = await EmailVerificationJob.findById(req.params.id);
     if (!isOwnedJob(job, req.user._id)) return res.status(404).json({ success: false, error: 'Verification job not found.' });
+    if (job.status === 'Processing' && req.params.action === 'resume') {
+      return res.json({ success: true, job, reused: true });
+    }
     let updated;
     if (action === 'pause' && job.status === 'Processing') {
       updated = await EmailVerificationJob.findOneAndUpdate(
@@ -309,7 +371,7 @@ router.post('/jobs/:id/:action', authenticateToken, requireUser, requireVerifier
     } else if (action === 'resume' && ['Paused', 'Failed'].includes(job.status)) {
       updated = await EmailVerificationJob.findOneAndUpdate(
         { _id: job._id, userId: req.user._id, status: job.status },
-        { $set: { status: 'Processing', error: null } },
+        { $set: { status: 'Processing', networkStatus: 'Resuming', error: null } },
         { new: true },
       );
       if (updated) startEmailVerificationJob(updated._id);
@@ -384,26 +446,18 @@ router.get('/jobs/:id/export', authenticateToken, requireUser, requireVerifierEn
       });
     };
     if (format === 'csv') {
-      await write('email,status,verificationLevel,mailboxExistence,domainStatus,dnsStatus,dnsRecords,mxStatus,mxRecords,mxTargetResolution,mailServerAvailability,provider,disposableStatus,disposableDatasetVersion,roleBased,catchAllStatus,smtpStatus,portStatus,authorizedSendingIpUsed,actualOutboundSourceIp,verificationMethod,confidence,reason,verifiedAt\r\n');
+      await write('email\r\n');
     }
     cursor = EmailVerificationResult.find({ jobId: req.params.id, userId: req.user._id })
       .sort({ _id: 1 })
       .lean()
       .cursor();
     for await (const result of cursor) {
+      const email = String(result.originalEmail || '').replace(/[\r\n\t]/g, '').trim();
       if (format === 'txt') {
-        await write(`${result.originalEmail}\t${result.status}\t${result.verificationLevel}\t${result.mailboxExistence}\t${result.domainStatus}\t${result.dnsStatus}\t${result.mxStatus}\t${result.confidence}\t${result.reason}\r\n`);
+        await write(`${email}\r\n`);
       } else {
-        await write([
-          result.originalEmail, result.status, result.verificationLevel, result.mailboxExistence, result.domainStatus,
-          result.dnsStatus, JSON.stringify(result.dnsRecords || {}),
-          result.mxStatus, JSON.stringify(result.mxRecords || []),
-          JSON.stringify(result.mxTargetResolution || []), result.mailServerAvailability,
-          result.provider, result.disposableStatus, result.disposableDatasetVersion,
-          result.roleBased, result.catchAllStatus, result.smtpStatus, JSON.stringify(result.portStatus || {}),
-          result.authorizedSendingIpUsed, result.actualOutboundSourceIp, result.verificationMethod,
-          result.confidence, result.reason, result.verifiedAt?.toISOString?.() || '',
-        ].map(safeCsv).join(',') + '\r\n');
+        await write(`${safeCsv(email)}\r\n`);
       }
     }
     return res.end();
@@ -412,7 +466,7 @@ router.get('/jobs/:id/export', authenticateToken, requireUser, requireVerifierEn
     if (res.destroyed) return;
     console.error('[Advanced Email Verifier] Export failed:', error);
     if (!res.headersSent) return res.status(500).json({ success: false, error: 'Unable to export verification results.' });
-    return res.end();
+    return res.destroy();
   }
 });
 

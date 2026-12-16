@@ -7,6 +7,7 @@ const SorterResultSchema = new mongoose.Schema({
   email: { type: String, required: true },
   domain: { type: String, default: '', index: true },
   status: { type: String, enum: ['Pending', 'Classified', 'Invalid', 'Unknown'], default: 'Pending', index: true },
+  networkRetryCount: { type: Number, default: 0 },
   provider: { type: String, default: null },
   providerCategory: { type: String, default: null },
   confidence: { type: String, enum: ['Confirmed', 'Probable', 'Insufficient Evidence', 'Unknown'], default: 'Unknown' },

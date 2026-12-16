@@ -103,17 +103,8 @@ function rememberDomain(domain, outcome, ttlMs) {
   DNS_CACHE.set(domain, { outcome, expiresAt: Date.now() + ttlMs });
 }
 
-async function resolveDomain(domain) {
-  const cached = DNS_CACHE.get(domain);
-  if (cached && cached.expiresAt > Date.now()) return cached.outcome;
-  if (cached) DNS_CACHE.delete(domain);
-
-  let mxOutcome = await lookupDomainMx(domain);
-  if (mxOutcome.dnsStatus === 'Temporary DNS Failure') {
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    mxOutcome = await lookupDomainMx(domain);
-  }
-
+async function resolveDomainOnce(domain) {
+  const mxOutcome = await lookupDomainMx(domain);
   const [a, aaaa, cname] = await Promise.all([
     safeResolve(() => dns.resolve4(domain, { ttl: true })),
     safeResolve(() => dns.resolve6(domain, { ttl: true })),
@@ -185,10 +176,6 @@ async function resolveDomain(domain) {
         ? 'DNS Target Resolution Inconclusive'
         : mxOutcome.dnsStatus === 'Valid MX Found' ? 'DNS Target Unresolved' : 'Not Applicable',
   };
-  if (!['Temporary DNS Failure', 'DNS Error'].includes(mxOutcome.dnsStatus)
-    && !['Temporary DNS Failure', 'DNS Error'].includes(dnsStatus)) {
-    rememberDomain(domain, outcome, cacheLifetimeMs(dnsRecords));
-  }
   return outcome;
 }
 
@@ -336,8 +323,37 @@ function classifyEmailAddress(value, mxOutcome) {
   return result;
 }
 
-async function lookupDomainMxWithRetry(domain) {
-  return resolveDomain(domain);
+async function resolveDomain(domain, options = {}) {
+  const cached = DNS_CACHE.get(domain);
+  if (cached && cached.expiresAt > Date.now()) return cached.outcome;
+  if (cached) DNS_CACHE.delete(domain);
+
+  const maxRetries = Number.isInteger(options.maxRetries)
+    ? Math.max(0, Math.min(10, options.maxRetries))
+    : 1;
+  const retryDelayMs = Number.isInteger(options.retryDelayMs)
+    ? Math.max(0, Math.min(30000, options.retryDelayMs))
+    : 250;
+  let outcome;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    outcome = await resolveDomainOnce(domain);
+    if (!['Temporary DNS Failure', 'DNS Error'].includes(outcome.mxStatus || outcome.dnsStatus)) break;
+    if (attempt >= maxRetries) break;
+    if (options.onRetry) await options.onRetry(attempt + 1, outcome);
+    if (retryDelayMs) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(30000, retryDelayMs * (2 ** Math.min(attempt, 5)))));
+    }
+  }
+
+  if (!['Temporary DNS Failure', 'DNS Error'].includes(outcome.mxStatus || outcome.dnsStatus)
+    && !['Temporary DNS Failure', 'DNS Error'].includes(outcome.dnsStatus)) {
+    rememberDomain(domain, outcome, cacheLifetimeMs(outcome.dnsRecords || { a: [], aaaa: [] }));
+  }
+  return outcome;
+}
+
+async function lookupDomainMxWithRetry(domain, options = {}) {
+  return resolveDomain(domain, options);
 }
 
 function clearDomainDnsCache() {

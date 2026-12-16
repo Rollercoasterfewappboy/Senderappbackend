@@ -45,6 +45,7 @@ const sorterRoutes = require('./routes/sorter.js');
 const emailVerifierRoutes = require('./routes/emailVerifier.js');
 const senderLicenseRoutes = require('./routes/senderLicense.js');
 const { recoverQueuedJobs, setSendingJobIo } = require('./services/sendingJobs.js');
+const { migrateLegacyEmailJobs } = require('./services/sendingRecipients.js');
 const { recoverSorterJobs } = require('./services/sorterJobs.js');
 const { recoverEmailVerificationJobs } = require('./services/emailVerificationJobs.js');
 const { closeSmtpTransports } = require('./utils/emailSenders.js');
@@ -368,9 +369,11 @@ async function connectToMongo() {
   ).then(async () => {
     console.log('Connected to MongoDB successfully');
     if (!jobsRecovered) {
-      jobsRecovered = true;
       try {
+        const migration = await migrateLegacyEmailJobs();
+        console.log(`Migrated ${migration.migratedRecipients} legacy email recipient(s) across ${migration.migratedJobs} job(s)`);
         await recoverQueuedJobs();
+        jobsRecovered = true;
         console.log('Recovered queued and interrupted sending jobs');
         const sorterJobsRecovered = await recoverSorterJobs();
         console.log(`Recovered ${sorterJobsRecovered} interrupted Email Sorter task(s) as paused`);

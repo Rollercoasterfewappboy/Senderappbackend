@@ -18,7 +18,17 @@ function createSemaphore() {
           };
         }
         control?.throwIfCancelled?.();
-        await new Promise((resolve) => waiters.push(resolve));
+        await new Promise((resolve) => {
+          let unregisterCancellation = () => {};
+          const wake = () => {
+            const waiterIndex = waiters.indexOf(wake);
+            if (waiterIndex !== -1) waiters.splice(waiterIndex, 1);
+            unregisterCancellation();
+            resolve();
+          };
+          waiters.push(wake);
+          unregisterCancellation = control?.onCancel?.(wake) || unregisterCancellation;
+        });
       }
     },
     get active() {

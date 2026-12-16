@@ -110,9 +110,18 @@ router.get('/jobs', authenticateToken, requireUser, requireSorterEntitlement, as
 router.post('/jobs', authenticateToken, requireUser, requireSorterEntitlement, async (req, res) => {
   try {
     const filename = String(req.body?.filename || '').replace(/[\\/\0]/g, '').slice(0, 180);
-    const job = await SorterJob.create({ userId: req.user._id, filename });
+    const clientRequestId = String(req.body?.clientRequestId || '').slice(0, 128) || null;
+    if (clientRequestId) {
+      const existing = await SorterJob.findOne({ userId: req.user._id, clientRequestId });
+      if (existing) return res.status(200).json({ success: true, job: existing, reused: true });
+    }
+    const job = await SorterJob.create({ userId: req.user._id, filename, clientRequestId });
     return res.status(201).json({ success: true, job });
   } catch (error) {
+    if (error.code === 11000 && req.body?.clientRequestId) {
+      const existing = await SorterJob.findOne({ userId: req.user._id, clientRequestId: req.body.clientRequestId });
+      if (existing) return res.status(200).json({ success: true, job: existing, reused: true });
+    }
     console.error('[Email Sorter] Failed to create job:', error);
     return res.status(500).json({ success: false, error: 'Unable to create sorter job.' });
   }
@@ -127,6 +136,18 @@ router.post('/jobs/:id/records', authenticateToken, requireUser, requireSorterEn
     const job = await SorterJob.findById(req.params.id);
     if (!isOwnedJob(job, req.user._id)) return res.status(404).json({ success: false, error: 'Sorter job not found.' });
     if (job.status !== 'Pending') return res.status(409).json({ success: false, error: 'Records can only be added before the task starts.' });
+    const batchId = String(req.body?.batchId || '').slice(0, 128);
+    if (batchId && job.importBatchIds.includes(batchId)) {
+      return res.json({
+        success: true,
+        accepted: 0,
+        duplicates: 0,
+        imported: job.imported,
+        duplicatesRemoved: job.duplicatesRemoved,
+        total: job.total,
+        reused: true,
+      });
+    }
 
     const normalized = new Map();
     let suppliedRecordCount = 0;
@@ -173,14 +194,31 @@ router.post('/jobs/:id/records', authenticateToken, requireUser, requireSorterEn
     }
     const total = await SorterResult.countDocuments({ jobId: job._id });
     const duplicates = suppliedRecordCount - accepted;
-    const updatedJob = await SorterJob.findOneAndUpdate(
-      { _id: job._id, userId: req.user._id },
-      {
-        $inc: { imported: suppliedRecordCount, duplicatesRemoved: duplicates },
-        $set: { total },
-      },
+    const batchFilter = batchId ? { importBatchIds: { $ne: batchId } } : {};
+    const update = {
+      $inc: { imported: suppliedRecordCount, duplicatesRemoved: duplicates },
+      $set: { total },
+    };
+    if (batchId) update.$addToSet = { importBatchIds: batchId };
+    let updatedJob = await SorterJob.findOneAndUpdate(
+      { _id: job._id, userId: req.user._id, status: 'Pending', ...batchFilter },
+      update,
       { new: true },
     ).select('imported duplicatesRemoved total');
+    if (!updatedJob && batchId) {
+      updatedJob = await SorterJob.findOne({ _id: job._id, userId: req.user._id }).select('imported duplicatesRemoved total importBatchIds');
+      if (updatedJob?.importBatchIds.includes(batchId)) {
+        return res.json({
+          success: true,
+          accepted,
+          duplicates,
+          imported: updatedJob.imported,
+          duplicatesRemoved: updatedJob.duplicatesRemoved,
+          total: updatedJob.total,
+          reused: true,
+        });
+      }
+    }
     if (!updatedJob) return res.status(404).json({ success: false, error: 'Sorter job not found.' });
     return res.json({
       success: true,
@@ -258,7 +296,7 @@ router.post('/jobs/:id/:action', authenticateToken, requireUser, requireSorterEn
     if (action === 'pause' && job.status === 'Processing') {
       updated = await SorterJob.findOneAndUpdate({ _id: job._id, userId: req.user._id, status: 'Processing' }, { $set: { status: 'Pause Requested' } }, { new: true });
     } else if (action === 'resume' && ['Paused', 'Failed', 'Partially Completed'].includes(job.status)) {
-      updated = await SorterJob.findOneAndUpdate({ _id: job._id, userId: req.user._id, status: job.status }, { $set: { status: 'Processing', error: null } }, { new: true });
+      updated = await SorterJob.findOneAndUpdate({ _id: job._id, userId: req.user._id, status: job.status }, { $set: { status: 'Processing', networkStatus: 'Resuming', error: null } }, { new: true });
       if (updated) startSorterJob(updated._id);
     } else if (action === 'cancel' && ['Pending', 'Paused'].includes(job.status)) {
       updated = await SorterJob.findOneAndUpdate({ _id: job._id, userId: req.user._id, status: job.status }, { $set: { status: 'Cancelled' } }, { new: true });

@@ -9,6 +9,7 @@ const express = require('express');
 const supertest = require('supertest');
 const User = require('../models/User.js');
 const SendingJob = require('../models/SendingJob.js');
+const SendingRecipient = require('../models/SendingRecipient.js');
 const compositionRoutes = require('../routes/composition.js');
 
 let mongoServer;
@@ -43,7 +44,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await Promise.all([User.deleteMany({}), SendingJob.deleteMany({})]);
+  await Promise.all([User.deleteMany({}), SendingJob.deleteMany({}), SendingRecipient.deleteMany({})]);
   user = await User.create({ firstName: 'Send', lastName: 'User', email: 'send@example.test', password: 'pass123456' });
   otherUser = await User.create({ firstName: 'Other', lastName: 'User', email: 'other@example.test', password: 'pass123456' });
   userToken = jwt.sign({ userId: String(user._id) }, process.env.JWT_SECRET);
@@ -56,6 +57,40 @@ afterAll(async () => {
 });
 
 describe('failed recipient TXT export', () => {
+  it('returns normalized recipient pages without embedding the recipient list in job details', async () => {
+    const job = await SendingJob.create({
+      userId: user._id,
+      channel: 'email',
+      status: 'Processing',
+      recipientStorageVersion: 2,
+      recipientStorageState: 'Ready',
+      totalRecipients: 5,
+      payload: { subject: 'Paged campaign' },
+      recipients: [],
+    });
+    await SendingRecipient.insertMany(Array.from({ length: 5 }, (_, index) => ({
+      jobId: job._id,
+      userId: user._id,
+      channel: 'email',
+      recipient: `page${index}@example.com`,
+      recipientKey: `page${index}@example.com`,
+      recipientOrdinal: index,
+      status: 'Queued',
+    })));
+
+    const details = await request.get(`/composition/sending-jobs/${job._id}`).set(auth(userToken));
+    const secondPage = await request.get(`/composition/sending-jobs/${job._id}/recipients?page=2&limit=2`).set(auth(userToken));
+
+    expect(details.status).toBe(200);
+    expect(details.body.job.recipients).toEqual([]);
+    expect(secondPage.status).toBe(200);
+    expect(secondPage.body).toMatchObject({ success: true, page: 2, limit: 2, count: 5, totalPages: 3 });
+    expect(secondPage.body.recipients.map(item => item.recipient)).toEqual([
+      'page2@example.com',
+      'page3@example.com',
+    ]);
+  });
+
   it('exports only unique final Failed recipients from the selected email job', async () => {
     const job = await makeJob(user, 'email', [
       { recipient: 'failed@example.com', status: 'Failed', processedAt: new Date() },

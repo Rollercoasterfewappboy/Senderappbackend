@@ -134,13 +134,18 @@ describe('Advanced Email Verifier routes and shared licensing', () => {
     });
     await request.post('/email-verifier/license/redeem').set(auth(userToken)).send({ key });
 
-    const created = await request.post('/email-verifier/jobs').set(auth(userToken)).send({
+    const createPayload = {
       filename: 'contacts.csv',
       concurrency: 1,
       delayMs: 0,
-    });
+      clientRequestId: 'stable-create-request',
+    };
+    const created = await request.post('/email-verifier/jobs').set(auth(userToken)).send(createPayload);
     expect(created.status).toBe(201);
     const jobId = created.body.job._id;
+    const createRetried = await request.post('/email-verifier/jobs').set(auth(userToken)).send(createPayload);
+    expect(createRetried.status).toBe(200);
+    expect(createRetried.body).toMatchObject({ reused: true, job: { _id: jobId } });
     const added = await request.post(`/email-verifier/jobs/${jobId}/records`).set(auth(userToken)).send({
       records: ['not-an-email', 'broken value', 'not-an-email'],
     });
@@ -162,6 +167,11 @@ describe('Advanced Email Verifier routes and shared licensing', () => {
       duplicatesRemoved: 2,
       total: 2,
     });
+    const retriableBatch = { batchId: 'stable-import-batch', records: ['batch-address', 'batch-address'] };
+    const batchAdded = await request.post(`/email-verifier/jobs/${jobId}/records`).set(auth(userToken)).send(retriableBatch);
+    const batchReplayed = await request.post(`/email-verifier/jobs/${jobId}/records`).set(auth(userToken)).send(retriableBatch);
+    expect(batchAdded.body).toMatchObject({ accepted: 1, imported: 6, duplicatesRemoved: 3, total: 3 });
+    expect(batchReplayed.body).toMatchObject({ reused: true, imported: 6, duplicatesRemoved: 3, total: 3 });
 
     const otherKey = generateProductLicenseKey(VERIFIER_PRODUCT_ID);
     await SorterLicense.create({
@@ -181,33 +191,51 @@ describe('Advanced Email Verifier routes and shared licensing', () => {
     expect(started.status).toBe(202);
     const completed = await waitForJob(jobId, 'Completed');
     expect(completed).toMatchObject({
-      imported: 4,
-      duplicatesRemoved: 2,
-      total: 2,
-      processed: 2,
-      invalid: 2,
+      imported: 6,
+      duplicatesRemoved: 3,
+      total: 3,
+      processed: 3,
+      invalid: 3,
     });
     const exported = await request.get(`/email-verifier/jobs/${jobId}/export?format=csv`).set(auth(userToken));
     expect(exported.status).toBe(200);
-    expect(exported.text).toContain('verificationLevel');
-    expect(exported.text).toContain('mailboxExistence');
-    expect(exported.text).toContain('active SMTP probing disabled');
-    expect(exported.text.trim().split('\r\n')).toHaveLength(3);
+    expect(exported.text.split('\r\n')[0]).toBe('email');
+    expect(exported.text).toContain('not-an-email');
+    expect(exported.text).not.toContain('verificationLevel');
+    expect(exported.text).not.toContain('Not Established');
+    expect(exported.text).not.toContain('active SMTP probing disabled');
+    expect(exported.text.trim().split('\r\n')).toHaveLength(4);
 
     const textExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=txt`).set(auth(userToken));
     expect(textExport.status).toBe(200);
-    expect(textExport.text).toContain('not-an-email\tInvalid');
-    expect(textExport.text).toContain('Not Established');
-    expect(textExport.text.trim().split('\r\n')).toHaveLength(2);
+    expect(textExport.text).toContain('not-an-email\r\n');
+    expect(textExport.text).not.toContain('\t');
+    expect(textExport.text).not.toContain('Invalid');
+    expect(textExport.text.trim().split('\r\n')).toHaveLength(3);
     const unsupportedExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=json`).set(auth(userToken));
     expect(unsupportedExport.status).toBe(400);
+
+    const largeAddressBatch = Array.from({ length: 2500 }, (_, index) => ({
+      userId: user._id,
+      jobId,
+      originalEmail: `bulk-${index}@example.test`,
+      email: `bulk-${index}@example.test`,
+      status: 'Valid',
+    }));
+    await EmailVerificationResult.insertMany(largeAddressBatch);
+    const largeTxtExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=txt`).set(auth(userToken));
+    const largeExportAddresses = largeTxtExport.text.trim().split('\r\n');
+    expect(largeTxtExport.status).toBe(200);
+    expect(largeExportAddresses).toHaveLength(2503);
+    expect(largeExportAddresses[largeExportAddresses.length - 1]).toBe('bulk-2499@example.test');
+    expect(largeTxtExport.text).not.toContain('\t');
 
     const single = await request.post('/email-verifier/verify').set(auth(userToken)).send({ email: 'not-an-email' });
     expect(single.status).toBe(202);
     const singleJob = await waitForJob(single.body.job._id, 'Completed');
     expect(singleJob).toMatchObject({ total: 1, processed: 1, invalid: 1 });
     expect(await EmailVerificationResult.countDocuments({ jobId: singleJob._id, status: 'Invalid' })).toBe(1);
-  });
+  }, 20000);
 
   it('requires verifier entitlement and distinguishes verified service egress from the authorized Sending IP', async () => {
     user.selfManagedIp = '1.1.1.1';
