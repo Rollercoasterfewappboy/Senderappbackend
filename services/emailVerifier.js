@@ -150,12 +150,15 @@ async function resolveDomain(domain) {
       return target;
     }));
 
+  const hasAddressRecord = dnsRecords.a.length > 0 || dnsRecords.aaaa.length > 0;
   const hasDnsData = Boolean(
-    dnsRecords.a.length || dnsRecords.aaaa.length || dnsRecords.cname.length
-    || mxOutcome.mxRecords?.length || mxOutcome.dnsStatus === 'No MX Record',
+    hasAddressRecord || dnsRecords.cname.length || mxOutcome.mxRecords?.length,
   );
   const errorCodes = [a.errorCode, aaaa.errorCode, cname.errorCode].filter(Boolean);
   const hasTemporaryFailure = errorCodes.some(isTemporaryDnsError);
+  const mxStatus = mxOutcome.dnsStatus === 'No MX Record' && hasAddressRecord
+    ? 'Implicit MX (A/AAAA)'
+    : mxOutcome.dnsStatus;
   const domainStatus = hasDnsData
     ? 'Valid'
     : mxOutcome.dnsStatus === 'Invalid Domain' && !hasTemporaryFailure
@@ -171,7 +174,7 @@ async function resolveDomain(domain) {
 
   const outcome = {
     ...mxOutcome,
-    mxStatus: mxOutcome.dnsStatus,
+    mxStatus,
     domainStatus,
     dnsStatus,
     dnsRecords,
@@ -215,6 +218,7 @@ function classifyEmailAddress(value, mxOutcome) {
     status: 'Unknown',
     syntaxStatus: parsed.valid ? 'Valid' : 'Invalid',
     mailboxExistence: 'Unconfirmed',
+    verificationLevel: 'Not Established',
     domainStatus: 'Unknown',
     dnsStatus: 'Not Checked',
     mxStatus: 'Not Checked',
@@ -281,7 +285,28 @@ function classifyEmailAddress(value, mxOutcome) {
     return result;
   }
 
+  const resolvedTargets = result.mxTargetResolution.filter((target) => target.status === 'Resolved').length;
+  const unresolvedTargets = result.mxTargetResolution.filter((target) => target.status === 'Unresolved').length;
+  const temporaryTargets = result.mxTargetResolution.filter((target) => target.status === 'Temporary DNS Failure').length;
+  const mxTargetCount = result.mxRecords.filter((record) => record.exchange).length;
+  const allMxTargetsChecked = result.mxTargetResolution.length === mxTargetCount;
+  if (mxStatus === 'Valid MX Found' && allMxTargetsChecked && result.mxTargetResolution.length && !resolvedTargets) {
+    if (temporaryTargets) {
+      result.reason = 'MX hosts could not be resolved reliably because DNS lookup failed temporarily.';
+      return result;
+    }
+    if (unresolvedTargets === result.mxTargetResolution.length) {
+      result.status = 'Risky';
+      result.confidence = 'Low';
+      result.reason = 'MX records exist, but the checked mail hosts did not resolve to network addresses; mail routing may be misconfigured.';
+      return result;
+    }
+  }
+
   if (disposable || roleBased) {
+    result.verificationLevel = mxStatus === 'Valid MX Found' || mxStatus === 'Implicit MX (A/AAAA)'
+      ? 'Domain Verified'
+      : 'Not Established';
     result.status = 'Risky';
     result.confidence = 'Medium';
     result.reason = [
@@ -292,13 +317,22 @@ function classifyEmailAddress(value, mxOutcome) {
     return result;
   }
   if (mxStatus === 'No MX Record') {
-    result.status = 'Risky';
+    result.reason = 'No MX record or implicit A/AAAA mail route was established; mailbox existence remains unconfirmed.';
     result.confidence = 'Low';
-    result.reason = 'No MX record was returned; implicit mail routing and mailbox existence are unconfirmed.';
     return result;
   }
+  if (mxStatus === 'Valid MX Found' || mxStatus === 'Implicit MX (A/AAAA)') {
+    result.status = 'Valid';
+    result.verificationLevel = 'Domain Verified';
+    result.confidence = 'Medium';
+    result.reason = mxStatus === 'Valid MX Found'
+      ? 'Valid syntax and MX mail routing were established. Individual mailbox existence remains unconfirmed.'
+      : 'Valid syntax and implicit mail routing through the domain A/AAAA records were established. Individual mailbox existence remains unconfirmed.';
+    return result;
+  }
+
   result.confidence = 'Low';
-  result.reason = 'Domain has MX records, but mailbox existence was not tested. No message or SMTP recipient probe was sent.';
+  result.reason = 'Available DNS evidence is insufficient to establish usable mail routing; mailbox existence remains unconfirmed.';
   return result;
 }
 

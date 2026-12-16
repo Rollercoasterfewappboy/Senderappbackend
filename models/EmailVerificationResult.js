@@ -16,6 +16,7 @@ const EmailVerificationResultSchema = new mongoose.Schema({
   providerCategory: { type: String, default: null },
   syntaxStatus: { type: String, enum: ['Valid', 'Invalid'], default: 'Invalid' },
   mailboxExistence: { type: String, default: 'Unconfirmed' },
+  verificationLevel: { type: String, enum: ['Mailbox Confirmed', 'Domain Verified', 'Not Established'], default: 'Not Established' },
   domainStatus: { type: String, enum: ['Valid', 'Invalid', 'Unknown'], default: 'Unknown' },
   dnsStatus: { type: String, default: 'Not Checked' },
   mxStatus: { type: String, default: 'Not Checked' },

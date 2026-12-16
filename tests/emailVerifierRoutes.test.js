@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import mongoose from 'mongoose';
 import jwt from 'jsonwebtoken';
 import { MongoMemoryServer } from 'mongodb-memory-server';
@@ -9,6 +9,7 @@ const express = require('express');
 const supertest = require('supertest');
 const User = require('../models/User.js');
 const SorterLicense = require('../models/SorterLicense.js');
+const axios = require('axios');
 const EmailVerificationJob = require('../models/EmailVerificationJob.js');
 const EmailVerificationResult = require('../models/EmailVerificationResult.js');
 const { VERIFIER_PRODUCT_ID, generateProductLicenseKey, hashLicenseKey, maskLicenseKey } = require('../services/sorterLicensing.js');
@@ -79,6 +80,10 @@ beforeEach(async () => {
 afterAll(async () => {
   await mongoose.disconnect();
   await mongoServer?.stop();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 describe('Advanced Email Verifier routes and shared licensing', () => {
@@ -184,6 +189,7 @@ describe('Advanced Email Verifier routes and shared licensing', () => {
     });
     const exported = await request.get(`/email-verifier/jobs/${jobId}/export?format=csv`).set(auth(userToken));
     expect(exported.status).toBe(200);
+    expect(exported.text).toContain('verificationLevel');
     expect(exported.text).toContain('mailboxExistence');
     expect(exported.text).toContain('active SMTP probing disabled');
     expect(exported.text.trim().split('\r\n')).toHaveLength(3);
@@ -191,6 +197,7 @@ describe('Advanced Email Verifier routes and shared licensing', () => {
     const textExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=txt`).set(auth(userToken));
     expect(textExport.status).toBe(200);
     expect(textExport.text).toContain('not-an-email\tInvalid');
+    expect(textExport.text).toContain('Not Established');
     expect(textExport.text.trim().split('\r\n')).toHaveLength(2);
     const unsupportedExport = await request.get(`/email-verifier/jobs/${jobId}/export?format=json`).set(auth(userToken));
     expect(unsupportedExport.status).toBe(400);
@@ -200,5 +207,35 @@ describe('Advanced Email Verifier routes and shared licensing', () => {
     const singleJob = await waitForJob(single.body.job._id, 'Completed');
     expect(singleJob).toMatchObject({ total: 1, processed: 1, invalid: 1 });
     expect(await EmailVerificationResult.countDocuments({ jobId: singleJob._id, status: 'Invalid' })).toBe(1);
+  });
+
+  it('requires verifier entitlement and distinguishes verified service egress from the authorized Sending IP', async () => {
+    user.selfManagedIp = '1.1.1.1';
+    await user.save();
+    const key = generateProductLicenseKey(VERIFIER_PRODUCT_ID);
+    await SorterLicense.create({
+      product: VERIFIER_PRODUCT_ID,
+      keyHash: hashLicenseKey(key),
+      keyId: new mongoose.Types.ObjectId().toString(),
+      maskedKey: maskLicenseKey(key),
+      status: 'Active',
+      createdBy: 'test-admin',
+      assignedTo: user._id,
+    });
+    await request.post('/email-verifier/license/redeem').set(auth(userToken)).send({ key });
+    vi.spyOn(axios, 'get').mockResolvedValueOnce({ data: { ip: '8.8.8.8' } });
+
+    const response = await request.get('/email-verifier/network-diagnostics').set(auth(userToken));
+    expect(response.status).toBe(200);
+    expect(response.body.diagnostics).toMatchObject({
+      authorizedSendingIp: '1.1.1.1',
+      verifierHttpEgressIp: '8.8.8.8',
+      matchesAuthorizedSendingIp: false,
+      egressCheckProvider: 'api.ipify.org',
+    });
+    expect(Array.isArray(response.body.diagnostics.dnsResolverAddresses)).toBe(true);
+
+    const unauthorized = await request.get('/email-verifier/network-diagnostics').set(auth(otherUserToken));
+    expect(unauthorized.status).toBe(403);
   });
 });

@@ -9,6 +9,7 @@ const RecipientSchema = new mongoose.Schema({
   },
   providerMessageId: String,
   error: String,
+  failedRecipientCleared: { type: Boolean, default: false },
   attempts: { type: Number, default: 0 },
   attemptHistory: [{
     attemptedAt: Date,

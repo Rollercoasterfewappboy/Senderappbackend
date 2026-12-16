@@ -26,20 +26,53 @@ describe('Advanced Email Verifier passive checks', () => {
     });
   });
 
-  it('does not claim mailbox validity from an MX record', () => {
+  it('classifies usable MX routing as domain-verified without claiming mailbox existence', () => {
     const result = classifyEmailAddress('person@example.com', {
       dnsStatus: 'Valid MX Found',
+      mxStatus: 'Valid MX Found',
+      domainStatus: 'Valid',
       mxRecords: [{ exchange: 'mx.example.com', priority: 10 }],
     });
     expect(result).toMatchObject({
-      status: 'Unknown',
+      status: 'Valid',
+      verificationLevel: 'Domain Verified',
       domainStatus: 'Valid',
       mailboxExistence: 'Unconfirmed',
       catchAllStatus: 'Not Determined — recipient probing disabled',
       smtpStatus: 'Not Tested — active SMTP probing disabled',
+      confidence: 'Medium',
+    });
+    expect(result.reason).toMatch(/mailbox existence remains unconfirmed/i);
+  });
+
+  it('recognizes implicit MX only when an address record establishes the fallback route', async () => {
+    vi.spyOn(dns, 'resolveMx').mockRejectedValue(Object.assign(new Error('no MX'), { code: 'ENODATA' }));
+    vi.spyOn(dns, 'resolve4').mockResolvedValue([{ address: '192.0.2.10', ttl: 30 }]);
+    vi.spyOn(dns, 'resolve6').mockRejectedValue(Object.assign(new Error('no AAAA'), { code: 'ENODATA' }));
+    vi.spyOn(dns, 'resolveCname').mockRejectedValue(Object.assign(new Error('no CNAME'), { code: 'ENODATA' }));
+
+    const outcome = await lookupDomainMxWithRetry('implicit.example');
+    expect(outcome).toMatchObject({ mxStatus: 'Implicit MX (A/AAAA)', domainStatus: 'Valid' });
+    expect(classifyEmailAddress('person@implicit.example', outcome)).toMatchObject({
+      status: 'Valid',
+      verificationLevel: 'Domain Verified',
+      mailboxExistence: 'Unconfirmed',
+    });
+  });
+
+  it('does not call an address valid when MX hosts fail to resolve', () => {
+    expect(classifyEmailAddress('person@example.com', {
+      dnsStatus: 'Resolved',
+      mxStatus: 'Valid MX Found',
+      domainStatus: 'Valid',
+      mxRecords: [{ exchange: 'missing.example.com', priority: 10 }],
+      mxTargetResolution: [{ exchange: 'missing.example.com', status: 'Unresolved', addresses: [] }],
+    })).toMatchObject({
+      status: 'Risky',
+      verificationLevel: 'Not Established',
+      mailboxExistence: 'Unconfirmed',
       confidence: 'Low',
     });
-    expect(result.reason).toMatch(/mailbox existence was not tested/i);
   });
 
   it('flags known disposable domains and common role-based local parts as risky signals', () => {
@@ -63,6 +96,7 @@ describe('Advanced Email Verifier passive checks', () => {
     })).toMatchObject({ status: 'Invalid', domainStatus: 'Valid' });
     expect(classifyEmailAddress('person@example.com', {
       dnsStatus: 'Temporary DNS Failure',
+      mxStatus: 'Temporary DNS Failure',
       mxRecords: [],
     })).toMatchObject({ status: 'Unknown', domainStatus: 'Unknown' });
   });

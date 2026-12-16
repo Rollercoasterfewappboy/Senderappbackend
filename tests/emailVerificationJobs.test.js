@@ -6,6 +6,15 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 const require = createRequire(import.meta.url);
 const EmailVerificationJob = require('../models/EmailVerificationJob.js');
 const EmailVerificationResult = require('../models/EmailVerificationResult.js');
+const emailVerifierService = require('../services/emailVerifier.js');
+emailVerifierService.lookupDomainMxWithRetry = async (domain) => ({
+  domain,
+  dnsStatus: 'Resolved',
+  mxStatus: 'Valid MX Found',
+  domainStatus: 'Valid',
+  mxRecords: [{ exchange: 'mx.example.com', priority: 10 }],
+  dnsRecords: { a: [], aaaa: [], cname: [], mxTargets: [] },
+});
 const { recoverEmailVerificationJobs, runEmailVerificationJob } = require('../services/emailVerificationJobs.js');
 
 let mongoServer;
@@ -35,6 +44,38 @@ afterAll(async () => {
 });
 
 describe('persistent Advanced Email Verifier jobs', () => {
+  it('persists domain-verified Valid results while keeping mailbox existence unconfirmed', async () => {
+    const userId = new mongoose.Types.ObjectId();
+    const job = await EmailVerificationJob.create({
+      userId,
+      filename: 'domain-verified.txt',
+      status: 'Processing',
+      total: 1,
+      concurrency: 1,
+      delayMs: 0,
+    });
+    await EmailVerificationResult.create({
+      userId,
+      jobId: job._id,
+      originalEmail: 'person@example.com',
+      email: 'person@example.com',
+      domain: 'example.com',
+      status: 'Pending',
+      syntaxStatus: 'Valid',
+    });
+
+    await runEmailVerificationJob(job._id);
+    const completed = await waitForStatus(job._id, 'Completed');
+    const result = await EmailVerificationResult.findOne({ jobId: job._id }).lean();
+
+    expect(completed).toMatchObject({ processed: 1, valid: 1, invalid: 0, risky: 0, unknown: 0 });
+    expect(result).toMatchObject({
+      status: 'Valid',
+      verificationLevel: 'Domain Verified',
+      mailboxExistence: 'Unconfirmed',
+    });
+  });
+
   it('stores malformed-address results and reconciles exact job counters', async () => {
     const userId = new mongoose.Types.ObjectId();
     const job = await EmailVerificationJob.create({

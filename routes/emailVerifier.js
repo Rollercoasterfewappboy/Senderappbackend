@@ -11,6 +11,7 @@ const {
 const { normalizeEmailAddress } = require('../services/emailSorter.js');
 const { startEmailVerificationJob } = require('../services/emailVerificationJobs.js');
 const { findActiveGlobalLicense } = require('../services/globalLicensing.js');
+const { getVerifierNetworkDiagnostics } = require('../services/verifierNetworkDiagnostics.js');
 
 const router = express.Router();
 const MAX_RECORDS_PER_BATCH = 500;
@@ -111,6 +112,19 @@ router.get('/jobs', authenticateToken, requireUser, requireVerifierEntitlement, 
   } catch (error) {
     console.error('[Advanced Email Verifier] Failed to list jobs:', error);
     return res.status(500).json({ success: false, error: 'Unable to load verification history.' });
+  }
+});
+
+router.get('/network-diagnostics', authenticateToken, requireUser, requireVerifierEntitlement, async (req, res) => {
+  try {
+    const diagnostics = await getVerifierNetworkDiagnostics(req.user.selfManagedIp);
+    return res.json({ success: true, diagnostics });
+  } catch (error) {
+    console.error('[Advanced Email Verifier] Network diagnostics failed:', error.message);
+    return res.status(502).json({
+      success: false,
+      error: 'Unable to verify the verifier service egress IP. DNS verification does not depend on this check.',
+    });
   }
 });
 
@@ -370,7 +384,7 @@ router.get('/jobs/:id/export', authenticateToken, requireUser, requireVerifierEn
       });
     };
     if (format === 'csv') {
-      await write('email,status,mailboxExistence,domainStatus,dnsStatus,dnsRecords,mxStatus,mxRecords,mxTargetResolution,mailServerAvailability,provider,disposableStatus,disposableDatasetVersion,roleBased,catchAllStatus,smtpStatus,portStatus,authorizedSendingIpUsed,actualOutboundSourceIp,verificationMethod,confidence,reason,verifiedAt\r\n');
+      await write('email,status,verificationLevel,mailboxExistence,domainStatus,dnsStatus,dnsRecords,mxStatus,mxRecords,mxTargetResolution,mailServerAvailability,provider,disposableStatus,disposableDatasetVersion,roleBased,catchAllStatus,smtpStatus,portStatus,authorizedSendingIpUsed,actualOutboundSourceIp,verificationMethod,confidence,reason,verifiedAt\r\n');
     }
     cursor = EmailVerificationResult.find({ jobId: req.params.id, userId: req.user._id })
       .sort({ _id: 1 })
@@ -378,10 +392,10 @@ router.get('/jobs/:id/export', authenticateToken, requireUser, requireVerifierEn
       .cursor();
     for await (const result of cursor) {
       if (format === 'txt') {
-        await write(`${result.originalEmail}\t${result.status}\t${result.mailboxExistence}\t${result.domainStatus}\t${result.mxStatus}\t${result.reason}\r\n`);
+        await write(`${result.originalEmail}\t${result.status}\t${result.verificationLevel}\t${result.mailboxExistence}\t${result.domainStatus}\t${result.dnsStatus}\t${result.mxStatus}\t${result.confidence}\t${result.reason}\r\n`);
       } else {
         await write([
-          result.originalEmail, result.status, result.mailboxExistence, result.domainStatus,
+          result.originalEmail, result.status, result.verificationLevel, result.mailboxExistence, result.domainStatus,
           result.dnsStatus, JSON.stringify(result.dnsRecords || {}),
           result.mxStatus, JSON.stringify(result.mxRecords || []),
           JSON.stringify(result.mxTargetResolution || []), result.mailServerAvailability,

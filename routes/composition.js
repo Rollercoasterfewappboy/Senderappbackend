@@ -9,6 +9,17 @@ const { pauseSendingJob, resumeSendingJob, cancelSendingJob } = require('../serv
 
 const router = express.Router();
 
+function getFailedRecipients(job) {
+  const recipients = new Map();
+  for (const item of job.recipients || []) {
+    if (item.status !== 'Failed' || item.failedRecipientCleared) continue;
+    const address = String(item.recipient || '').trim();
+    const key = address.toLowerCase();
+    if (address && !recipients.has(key)) recipients.set(key, address);
+  }
+  return [...recipients.values()];
+}
+
 router.get('/drafts', authenticateToken, requireUser, async (req, res) => {
   const type = String(req.query.type || '').toLowerCase();
   const query = { userId: req.user._id };
@@ -95,6 +106,37 @@ router.get('/sending-jobs/:id', authenticateToken, requireUser, async (req, res)
   const job = await SendingJob.findOne({ _id: req.params.id, userId: req.user._id });
   if (!job) return res.status(404).json({ success: false, error: 'Sending job not found' });
   res.json({ success: true, job });
+});
+
+router.get('/sending-jobs/:id/failed-recipients', authenticateToken, requireUser, async (req, res) => {
+  const job = await SendingJob.findOne({ _id: req.params.id, userId: req.user._id, channel: 'email' });
+  if (!job) return res.status(404).json({ success: false, error: 'Email sending job not found' });
+  const recipients = getFailedRecipients(job);
+  res.json({ success: true, jobId: job._id, recipients, count: recipients.length });
+});
+
+router.get('/sending-jobs/:id/failed-recipients.txt', authenticateToken, requireUser, async (req, res) => {
+  const job = await SendingJob.findOne({ _id: req.params.id, userId: req.user._id, channel: 'email' });
+  if (!job) return res.status(404).json({ success: false, error: 'Email sending job not found' });
+  const recipients = getFailedRecipients(job);
+  const contents = recipients.length ? `${recipients.join('\n')}\n` : '';
+  res.type('text/plain').attachment(`failed-recipients-${job._id}.txt`).send(contents);
+});
+
+router.post('/sending-jobs/:id/failed-recipients/clear', authenticateToken, requireUser, async (req, res) => {
+  const job = await SendingJob.findOneAndUpdate(
+    { _id: req.params.id, userId: req.user._id, channel: 'email' },
+    { $set: { 'recipients.$[recipient].failedRecipientCleared': true } },
+    { new: true, arrayFilters: [{ 'recipient.status': 'Failed' }] },
+  );
+  if (!job) return res.status(404).json({ success: false, error: 'Email sending job not found' });
+  const recipients = getFailedRecipients(job);
+  req.app.get('io')?.to(String(job.userId)).emit('email-failed-recipients-cleared', {
+    jobId: String(job._id),
+    recipients,
+    count: recipients.length,
+  });
+  res.json({ success: true, jobId: job._id, recipients, count: recipients.length });
 });
 
 router.post('/sending-jobs/:id/cancel', authenticateToken, requireUser, async (req, res) => {
