@@ -91,9 +91,27 @@ router.post('/redeem', authenticateToken, requireUser, async (req, res) => {
     if (!result.success) {
       return res.status(result.status).json({ success: false, code: result.code, error: result.error });
     }
+    const activeGlobal = await findActiveGlobalLicense(req.user._id);
+    const globalActive = Boolean(activeGlobal);
+    const features = {
+      sender: { active: true, source: 'global' },
+      sorter: { active: true, source: 'global' },
+      verifier: { active: true, source: 'global' },
+    };
     return res.json({
       success: true,
       alreadyActive: Boolean(result.alreadyActive),
+      globalActive,
+      globalLicense: activeGlobal ? {
+        keyId: activeGlobal.keyId,
+        maskedKey: activeGlobal.maskedKey,
+        status: 'Redeemed',
+        redemptionStatus: 'Redeemed',
+        entitlementActive: true,
+        redeemedAt: activeGlobal.redeemedAt,
+      } : null,
+      features,
+      allFeatureAccessActive: Object.values(features).every((feature) => feature.active),
       message: result.alreadyActive
         ? 'Your Global Application License is already active.'
         : 'Global Application License activated. All licensed InboxGuaranteed features are unlocked.',
