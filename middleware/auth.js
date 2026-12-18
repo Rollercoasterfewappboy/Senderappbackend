@@ -2,6 +2,7 @@ const jwt = require('jsonwebtoken')
 const User = require('../models/User.js')
 const GlobalAdmin = require('../models/GlobalAdmin.js')
 const { normalizeIp, isPublicIp } = require('../utils/ipAddress.js')
+const AuthSession = require('../models/AuthSession.js')
 
 const normalizeIpRaw = normalizeIp
 const isPrivateIP = (ip) => {
@@ -73,7 +74,30 @@ const authenticateToken = async (req, res, next) => {
       return res.status(401).json({ message: 'Access token required' })
     }
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET)
+    const preliminary = jwt.decode(token);
+    let decoded;
+    if (process.env.CENTRAL_AUTH_VALIDATE_URL && preliminary?.sid) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      let response;
+      try {
+        response = await fetch(process.env.CENTRAL_AUTH_VALIDATE_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ sessionId: preliminary.sid }),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (!response.ok) {
+        return res.status(401).json({ message: 'Central authentication session is inactive or revoked' });
+      }
+      const validation = await response.json();
+      decoded = { ...preliminary, userId: validation.userId || preliminary.userId };
+    } else {
+      decoded = jwt.verify(token, process.env.JWT_SECRET);
+    }
 
     // ===== GLOBAL ADMIN TOKEN =====
     if (decoded.type === 'global-admin') {
@@ -104,6 +128,17 @@ const authenticateToken = async (req, res, next) => {
     }
     // ===== REGULAR USER TOKEN =====
     else {
+      if (!decoded.sid && process.env.NODE_ENV !== 'test') {
+        return res.status(401).json({ message: 'Session credentials required' });
+      }
+      if (!process.env.CENTRAL_AUTH_VALIDATE_URL && decoded.sid) {
+        const session = await AuthSession.findOne({ sessionId: decoded.sid, userId: decoded.userId, status: 'Active' });
+        if (!session || session.expiresAt <= new Date()) {
+          return res.status(401).json({ message: 'Session is inactive or revoked' });
+        }
+        session.lastValidatedAt = new Date();
+        await session.save();
+      }
       const user = await User.findById(decoded.userId).select('-password')
 
       if (!user || user.isDeleted || !user.isActive) {

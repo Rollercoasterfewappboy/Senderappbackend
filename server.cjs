@@ -30,6 +30,7 @@ const { Server } = require('socket.io');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const jwt = require('jsonwebtoken');
+const AuthSession = require('./models/AuthSession.js');
 
 // Import routes
 const authRoutes = require('./routes/auth.js');
@@ -77,21 +78,18 @@ String(process.env.CLIENT_URL || '').split(',').forEach(addAllowedOrigin);
   'https://www.inboxguaranteed.xyz',
 ].forEach(addAllowedOrigin);
 
-const developmentPorts = new Set(['5173', '5174', '5175', '4173', '5500']);
-if (process.env.VITE_PORT) developmentPorts.add(String(process.env.VITE_PORT));
-if (process.env.NODE_ENV === 'development' && process.env.RENDER !== 'true') {
-  for (const port of developmentPorts) {
-    allowedOrigins.add(`http://127.0.0.1:${port}`);
-    allowedOrigins.add(`http://localhost:${port}`);
-  }
-}
+[
+  'http://127.0.0.1:5173',
+  'http://localhost:5173',
+].forEach((origin) => allowedOrigins.add(origin));
 
 const isAllowedOrigin = (origin) => isAllowedSocketOrigin(origin, allowedOrigins);
+const isAllowedHttpOrigin = (origin) => !origin || allowedOrigins.has(origin);
 
 const corsMethods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
 const corsOptions = {
   origin: (origin, callback) => {
-    if (isAllowedOrigin(origin)) return callback(null, true);
+    if (isAllowedHttpOrigin(origin)) return callback(null, true);
     return callback(new Error('CORS origin not allowed'));
   },
   methods: corsMethods,
@@ -172,17 +170,35 @@ app.use('/uploads', express.static(UPLOADS_DIR, {
 // Socket.IO with JWT auth
 // ---------------------
 io.use((socket, next) => {
+  (async () => {
   try {
     const token = socket.handshake.auth?.token;
     if (!token) return next(new Error('No token provided'));
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const preliminary = jwt.decode(token);
+    const decoded = process.env.CENTRAL_AUTH_VALIDATE_URL && preliminary?.sid
+      ? preliminary
+      : jwt.verify(token, process.env.JWT_SECRET);
+    if (!decoded.sid) return next(new Error('Session credentials required'));
+    if (process.env.CENTRAL_AUTH_VALIDATE_URL) {
+      const response = await fetch(process.env.CENTRAL_AUTH_VALIDATE_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ sessionId: decoded.sid }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) return next(new Error('Central authentication session is inactive'));
+    } else {
+      const session = await AuthSession.findOne({ sessionId: decoded.sid, userId: decoded.userId, status: 'Active' });
+      if (!session || session.expiresAt <= new Date()) return next(new Error('Session is inactive'));
+    }
     socket.user = decoded; // attach user info
     next();
   } catch (err) {
     console.error('Socket auth error:', err.message);
     return next(new Error('Invalid token'));
   }
+  })();
 });
 
 io.on('connection', (socket) => {

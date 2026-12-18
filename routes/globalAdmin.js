@@ -38,6 +38,42 @@ const LICENSE_PRODUCTS = [PRODUCT_ID, VERIFIER_PRODUCT_ID, SENDER_PRODUCT_ID]
 
 const router = express.Router()
 
+function normalizeSearch(value) {
+  return String(value || '').trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+function licenseSearchText(license) {
+  const assigned = license.assignedTo || {}
+  const redeemed = license.redeemedBy || {}
+  const dates = [license.createdAt, license.updatedAt, license.expiresAt, license.redeemedAt]
+    .filter(Boolean)
+    .flatMap((date) => [new Date(date).toLocaleString(), new Date(date).toISOString(), new Date(date).toLocaleDateString()]);
+  return [
+    license.keyId,
+    license.maskedKey,
+    license.product,
+    license.status,
+    license.redemptionStatus,
+    license.createdBy,
+    assigned._id,
+    assigned.email,
+    assigned.firstName,
+    assigned.lastName,
+    `${assigned.firstName || ''} ${assigned.lastName || ''}`,
+    redeemed._id,
+    redeemed.email,
+    redeemed.firstName,
+    redeemed.lastName,
+    `${redeemed.firstName || ''} ${redeemed.lastName || ''}`,
+    license.entitlementActive ? 'active enabled' : 'inactive disabled',
+    ...dates,
+  ].filter(Boolean).join(' ').toLowerCase()
+}
+
+function normalizedSearchTerm(term) {
+  return String(term || '').trim()
+}
+
 async function cancelUserSenderJobs(userId) {
   if (!userId) return
   const jobs = await SendingJob.find({
@@ -611,14 +647,33 @@ router.get('/profile', authenticateToken, requireGlobalAdmin, async (req, res) =
 
 router.get('/sorter-licenses', authenticateToken, requireGlobalAdmin, async (req, res) => {
   try {
-    const licenses = await SorterLicense.find({ product: { $in: LICENSE_PRODUCTS } })
-      .select('-keyHash')
+    const term = normalizeSearch(req.query.q)
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1)
+    const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 100))
+    const docs = await SorterLicense.find({ product: { $in: LICENSE_PRODUCTS }, status: { $ne: 'Deleted' } })
+      .select('+keyHash')
       .populate('redeemedBy', 'firstName lastName email')
       .populate('assignedTo', 'firstName lastName email')
       .sort({ createdAt: -1 })
-      .limit(500)
+      .limit(5000)
       .lean()
-    return res.json({ success: true, licenses })
+    let filtered = docs
+    if (term) {
+      const productHash = hashLicenseKey(normalizedSearchTerm(term))
+      filtered = docs.filter((license) => (
+        licenseSearchText(license).includes(term)
+        || (productHash && String(license.keyHash || '') === productHash)
+      ))
+    }
+    const total = filtered.length
+    const licenses = filtered
+      .slice((page - 1) * limit, page * limit)
+      .map(({ keyHash, ...license }) => license)
+    return res.json({
+      success: true,
+      licenses,
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    })
   } catch (error) {
     console.error('list sorter licenses error:', error)
     return res.status(500).json({ success: false, message: 'Unable to load sorter licenses' })
@@ -790,6 +845,65 @@ router.put('/sorter-licenses/:id/revoke', authenticateToken, requireGlobalAdmin,
   }
 })
 
+router.put('/sorter-licenses/:id/reactivate', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const license = await SorterLicense.findOne({
+      _id: req.params.id,
+      product: { $in: LICENSE_PRODUCTS },
+      status: 'Disabled',
+    })
+    if (!license) return res.status(404).json({ success: false, message: 'Disabled product license not found' })
+    if (license.expiresAt && license.expiresAt <= new Date()) {
+      license.status = 'Expired'
+      license.history.push({ action: 'Expired', actor: req.globalAdmin?.email || 'global-admin' })
+      await license.save()
+      return res.status(409).json({ success: false, message: 'Expired licenses cannot be enabled' })
+    }
+    license.status = license.redemptionStatus === 'Redeemed' ? 'Redeemed' : 'Active'
+    license.entitlementActive = license.redemptionStatus === 'Redeemed'
+    license.history.push({ action: 'Reactivated', actor: req.globalAdmin?.email || 'global-admin' })
+    await license.save()
+    return res.json({ success: true, license: license.toObject({ transform: (_doc, value) => { delete value.keyHash; return value } }) })
+  } catch (error) {
+    console.error('reactivate product license error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to reactivate product license' })
+  }
+})
+
+router.put('/sorter-licenses/:id/regenerate', authenticateToken, requireGlobalAdmin, async (req, res) => {
+  try {
+    const license = await SorterLicense.findOne({
+      _id: req.params.id,
+      product: { $in: LICENSE_PRODUCTS },
+      status: { $nin: ['Deleted', 'Revoked'] },
+    })
+    if (!license) return res.status(404).json({ success: false, message: 'Eligible product license not found' })
+
+    const previousOwner = license.redeemedBy
+    const rawKey = generateProductLicenseKey(license.product)
+    license.keyHash = hashLicenseKey(rawKey)
+    license.keyId = crypto.randomUUID()
+    license.maskedKey = maskLicenseKey(rawKey)
+    license.status = 'Active'
+    license.redemptionStatus = 'Unredeemed'
+    license.entitlementActive = false
+    license.redeemedBy = null
+    license.redeemedAt = null
+    license.deletedAt = null
+    license.history.push({ action: 'Key regenerated; previous key invalidated', actor: req.globalAdmin?.email || 'global-admin' })
+    await license.save()
+    if (previousOwner) await cancelSenderJobsIfNoEntitlement(previousOwner)
+    return res.json({
+      success: true,
+      key: rawKey,
+      license: license.toObject({ transform: (_doc, value) => { delete value.keyHash; return value } }),
+    })
+  } catch (error) {
+    console.error('regenerate product license error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to regenerate product license key' })
+  }
+})
+
 router.delete('/sorter-licenses/:id', authenticateToken, requireGlobalAdmin, async (req, res) => {
   try {
     const license = await SorterLicense.findOneAndUpdate(
@@ -811,14 +925,33 @@ router.delete('/sorter-licenses/:id', authenticateToken, requireGlobalAdmin, asy
 
 router.get('/global-licenses', authenticateToken, requireGlobalAdmin, async (req, res) => {
   try {
-    const licenses = await GlobalLicense.find({})
-      .select('-keyHash')
+    const term = normalizeSearch(req.query.q)
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1)
+    const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 100))
+    const docs = await GlobalLicense.find({ status: { $ne: 'Deleted' } })
+      .select('+keyHash')
       .populate('assignedTo', 'firstName lastName email')
       .populate('redeemedBy', 'firstName lastName email')
       .sort({ createdAt: -1 })
-      .limit(500)
+      .limit(5000)
       .lean()
-    return res.json({ success: true, licenses })
+    let filtered = docs
+    if (term) {
+      const globalHash = hashGlobalLicenseKey(normalizedSearchTerm(term))
+      filtered = docs.filter((license) => (
+        licenseSearchText(license).includes(term)
+        || (globalHash && String(license.keyHash || '') === globalHash)
+      ))
+    }
+    const total = filtered.length
+    const licenses = filtered
+      .slice((page - 1) * limit, page * limit)
+      .map(({ keyHash, ...license }) => license)
+    return res.json({
+      success: true,
+      licenses,
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    })
   } catch (error) {
     console.error('list Global Licenses error:', error)
     return res.status(500).json({ success: false, message: 'Unable to load Global Licenses' })

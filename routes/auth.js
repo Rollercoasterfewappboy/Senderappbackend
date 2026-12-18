@@ -7,6 +7,8 @@ const crypto = require('crypto')
 const User = require('../models/User.js')
 const { authenticateToken, getRequestIp } = require('../middleware/auth.js')
 const { getMaskedBankDetails } = require('../utils/encryption.js')
+const AuthSession = require('../models/AuthSession.js')
+const { claimSession, issueSessionToken, logoutSession, validateSessionToken } = require('../services/authSessions.js')
 
 const router = express.Router()
 
@@ -61,16 +63,46 @@ router.post('/login', async (req, res) => {
     user.lastLogin = new Date()
     await user.save()
 
-    // Generate token
-    const token = jwt.sign(
-      { userId: user._id, email: user.email },
-      process.env.JWT_SECRET,
-      { expiresIn: '7d' }
-    )
+    const clientType = req.body?.clientType === 'hosted_web' ? 'hosted_web' : 'hosted_web';
+    const restoreSessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
+    if (restoreSessionId) {
+      const existing = await AuthSession.findOne({
+        sessionId: restoreSessionId,
+        userId: user._id,
+        clientType: 'hosted_web',
+        status: 'Active',
+      });
+      if (existing) {
+        return res.json({
+          message: 'Login successful',
+          restored: true,
+          token: issueSessionToken(user, existing),
+          sessionId: existing.sessionId,
+          expiresAt: existing.expiresAt,
+          user: {
+            id: user._id,
+            firstName: user.firstName,
+            lastName: user.lastName,
+            email: user.email,
+            isEmailConfirmed: user.isEmailConfirmed,
+          },
+        });
+      }
+    }
+    const claimed = await claimSession({ userId: user._id, clientType, metadata: { ip: req.ip } });
+    if (!claimed.success) {
+      return res.status(409).json({
+        code: 'SESSION_ACTIVE',
+        message: 'This account is already active on another device or platform.',
+      });
+    }
+    const token = issueSessionToken(user, claimed.session);
 
     res.json({
       message: 'Login successful',
       token,
+      sessionId: claimed.session.sessionId,
+      expiresAt: claimed.session.expiresAt,
       user: {
         id: user._id,
         firstName: user.firstName,
@@ -352,6 +384,79 @@ router.put('/profile', authenticateToken, async (req, res) => {
     res.status(500).json({ message: 'Error updating profile' })
   }
 })
+
+router.post('/session/login', async (req, res) => {
+  try {
+    const { email, password, clientType, installationId } = req.body || {};
+    if (clientType !== 'electron_desktop' || typeof installationId !== 'string' || installationId.length < 16) {
+      return res.status(400).json({ code: 'INVALID_CLIENT', message: 'Electron installation information is required.' });
+    }
+    const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const user = await User.findOne({ email: normalizedEmail, isDeleted: false });
+    if (!user || !user.isActive || !user.isEmailConfirmed) {
+      return res.status(400).json({ code: 'INVALID_CREDENTIALS', message: 'Invalid credentials' });
+    }
+    const isMatch = await user.comparePassword(typeof password === 'string' ? password : '');
+    if (!isMatch) return res.status(400).json({ code: 'INVALID_CREDENTIALS', message: 'Invalid credentials' });
+
+    const existing = await AuthSession.findOne({ userId: user._id, status: 'Active', installationId, clientType: 'electron_desktop' });
+    if (existing) {
+      const token = issueSessionToken(user, existing);
+      return res.json({ success: true, restored: true, token, sessionId: existing.sessionId, expiresAt: existing.expiresAt, user: { id: user._id, email: user.email } });
+    }
+    const claimed = await claimSession({ userId: user._id, clientType, installationId, metadata: { ip: req.ip } });
+    if (!claimed.success) {
+      return res.status(409).json({ code: 'SESSION_ACTIVE', message: 'This account is already active on another device or platform.' });
+    }
+    return res.json({
+      success: true,
+      restored: false,
+      token: issueSessionToken(user, claimed.session),
+      sessionId: claimed.session.sessionId,
+      expiresAt: claimed.session.expiresAt,
+      user: { id: user._id, firstName: user.firstName, lastName: user.lastName, email: user.email },
+    });
+  } catch (error) {
+    console.error('[Auth Session] Electron login failed:', error);
+    return res.status(500).json({ code: 'SERVER_ERROR', message: 'Unable to authenticate Electron session.' });
+  }
+});
+
+router.post('/session/validate', authenticateToken, async (req, res) => {
+  const sessionId = req.body?.sessionId;
+  const session = await AuthSession.findOne({ sessionId, userId: req.user._id, status: 'Active' });
+  if (!session) return res.status(401).json({ code: 'SESSION_INACTIVE', message: 'Session is inactive or revoked.' });
+  session.lastValidatedAt = new Date();
+  await session.save();
+  return res.json({ success: true, sessionId: session.sessionId, userId: req.user._id });
+});
+
+router.post('/session/heartbeat', authenticateToken, async (req, res) => {
+  const sessionId = req.body?.sessionId;
+  const session = await AuthSession.findOne({ sessionId, userId: req.user._id, status: 'Active' });
+  if (!session) return res.status(401).json({ code: 'SESSION_INACTIVE', message: 'Session is inactive or revoked.' });
+  session.lastHeartbeatAt = new Date();
+  session.lastValidatedAt = new Date();
+  await session.save();
+  return res.json({ success: true, token: issueSessionToken(req.user, session), expiresAt: session.expiresAt });
+});
+
+router.post('/session/logout', authenticateToken, async (req, res) => {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+  let sessionId = req.body?.sessionId;
+  if (!sessionId && token) {
+    try {
+      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      sessionId = decoded.sid;
+    } catch {}
+  }
+  if (!sessionId) return res.status(400).json({ code: 'SESSION_REQUIRED', message: 'Session ID is required.' });
+  const session = await AuthSession.findOne({ sessionId, userId: req.user._id });
+  if (!session) return res.status(404).json({ code: 'SESSION_NOT_FOUND', message: 'Session not found.' });
+  await logoutSession(sessionId);
+  return res.json({ success: true });
+});
 
 module.exports = router
 
