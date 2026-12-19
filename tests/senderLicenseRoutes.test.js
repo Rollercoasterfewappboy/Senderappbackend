@@ -10,6 +10,8 @@ const supertest = require('supertest');
 const User = require('../models/User.js');
 const SorterLicense = require('../models/SorterLicense.js');
 const GlobalLicense = require('../models/GlobalLicense.js');
+const GlobalAdmin = require('../models/GlobalAdmin.js');
+const AuthSession = require('../models/AuthSession.js');
 const SendingJob = require('../models/SendingJob.js');
 const EmailVerificationJob = require('../models/EmailVerificationJob.js');
 const { SENDER_PRODUCT_ID, PRODUCT_ID, VERIFIER_PRODUCT_ID } = require('../services/sorterLicensing.js');
@@ -21,6 +23,7 @@ const emailRoutes = require('../routes/email.js');
 const smsRoutes = require('../routes/sms.js');
 const notesRoutes = require('../routes/notes.js');
 const globalLicenseRoutes = require('../routes/globalLicense.js');
+const authRoutes = require('../routes/auth.js');
 
 let mongoServer;
 let request;
@@ -65,6 +68,7 @@ beforeAll(async () => {
   app.use(express.json());
   app.use('/sender-license', senderLicenseRoutes);
   app.use('/global-license', globalLicenseRoutes);
+  app.use('/auth', authRoutes);
   app.use('/sorter', sorterRoutes);
   app.use('/email-verifier', verifierRoutes);
   app.use('/email', emailRoutes);
@@ -85,6 +89,8 @@ beforeEach(async () => {
     GlobalLicense.deleteMany({}),
     SendingJob.deleteMany({}),
     EmailVerificationJob.deleteMany({}),
+    GlobalAdmin.deleteMany({}),
+    AuthSession.deleteMany({}),
   ]);
   user = await User.create({
     firstName: 'Licensed',
@@ -120,6 +126,59 @@ afterAll(async () => {
 });
 
 describe('assigned product lifetime licenses and sender access', () => {
+  it('provisions local backend configuration only for an active Electron session', async () => {
+    process.env.MONGODB_URI = 'mongodb://configured.test/inboxguaranteed';
+    const session = await AuthSession.create({
+      userId: user._id,
+      sessionId: 'electron-config-session',
+      installationId: 'electron-installation-id',
+      clientType: 'electron_desktop',
+      status: 'Active',
+      createdAt: new Date(),
+      lastHeartbeatAt: new Date(),
+      lastValidatedAt: new Date(),
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+    });
+    const sessionToken = jwt.sign({
+      userId: String(user._id),
+      sid: session.sessionId,
+      clientType: 'electron_desktop',
+    }, process.env.JWT_SECRET);
+    const response = await request.post('/auth/session/config')
+      .set(auth(sessionToken))
+      .send({ sessionId: session.sessionId });
+
+    expect(response.status).toBe(200);
+    expect(response.body.config).toEqual({
+      MONGODB_URI: 'mongodb://configured.test/inboxguaranteed',
+      JWT_SECRET: process.env.JWT_SECRET,
+    });
+  });
+
+  it('restores database-backed Global Admin login with the existing bcrypt password', async () => {
+    const admin = await GlobalAdmin.create({
+      email: 'admin@example.test',
+      password: 'existing-admin-password',
+      isOriginal: true,
+      appPremiumMode: true,
+    });
+    const login = await adminRequest.post('/global-admin/login').send({
+      email: 'ADMIN@example.test',
+      password: 'existing-admin-password',
+    });
+
+    expect(login.status).toBe(200);
+    expect(login.body).toMatchObject({
+      success: true,
+      admin: { id: String(admin._id), email: 'admin@example.test', isOriginal: true },
+    });
+    expect(jwt.verify(login.body.token, process.env.JWT_SECRET)).toMatchObject({
+      adminId: String(admin._id),
+      email: 'admin@example.test',
+      type: 'global-admin',
+    });
+  });
+
   it('requires an assigned user and keeps each feature key exclusive to its product', async () => {
     const missingAssignment = await adminRequest.post('/global-admin/sorter-licenses')
       .set(auth(adminToken))

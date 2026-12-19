@@ -441,6 +441,29 @@ router.post('/session/heartbeat', authenticateToken, async (req, res) => {
   return res.json({ success: true, token: issueSessionToken(req.user, session), expiresAt: session.expiresAt });
 });
 
+router.post('/session/config', authenticateToken, async (req, res) => {
+  const sessionId = req.body?.sessionId;
+  const session = await AuthSession.findOne({
+    sessionId,
+    userId: req.user._id,
+    clientType: 'electron_desktop',
+    status: 'Active',
+  });
+  if (!session) {
+    return res.status(401).json({ code: 'SESSION_INACTIVE', message: 'Session is inactive or revoked.' });
+  }
+  if (!process.env.MONGODB_URI || !process.env.JWT_SECRET) {
+    return res.status(500).json({ code: 'CONFIG_UNAVAILABLE', message: 'Local backend configuration is unavailable.' });
+  }
+  return res.json({
+    success: true,
+    config: {
+      MONGODB_URI: process.env.MONGODB_URI,
+      JWT_SECRET: process.env.JWT_SECRET,
+    },
+  });
+});
+
 router.post('/session/logout', authenticateToken, async (req, res) => {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';

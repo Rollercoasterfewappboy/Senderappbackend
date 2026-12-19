@@ -116,26 +116,58 @@ const generateCredentials = () => {
 // POST /login - Global admin login
 router.post('/login', async (req, res) => {
   try {
-    const { email, password } = req.body
+    const normalizedEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : ''
+    const password = typeof req.body?.password === 'string' ? req.body.password : ''
 
     // Validate inputs
-    if (!email || !password) {
+    if (!normalizedEmail || !password) {
       return res.status(400).json({ success: false, message: 'Email and password are required' })
     }
-    // Only env-based global admin allowed (no DB lookup).
-    const envEmail = process.env.GLOBAL_ADMIN_EMAIL && process.env.GLOBAL_ADMIN_EMAIL.toLowerCase()
+    const envEmail = process.env.GLOBAL_ADMIN_EMAIL
+      ? process.env.GLOBAL_ADMIN_EMAIL.trim().toLowerCase()
+      : ''
     const envPassword = process.env.GLOBAL_ADMIN_PASSWORD
     const jwtSecret = process.env.JWT_SECRET
 
-    if (!envEmail || !envPassword || !jwtSecret) {
+    if (!jwtSecret) {
       return res.status(500).json({ success: false, message: 'Global admin authentication is not configured on server' })
     }
 
-    if (email.toLowerCase() !== envEmail || password !== envPassword) {
+    const admin = await GlobalAdmin.findOne({ email: normalizedEmail })
+    if (admin) {
+      if (admin.isLocked()) {
+        return res.status(429).json({ success: false, message: 'Account is locked. Try again later.' })
+      }
+      const isPasswordValid = await admin.comparePassword(password)
+      if (!isPasswordValid) {
+        await admin.incLoginAttempts()
+        return res.status(401).json({ success: false, message: 'Invalid email or password' })
+      }
+      if (admin.loginAttempts > 0) await admin.resetLoginAttempts()
+      admin.lastLogin = new Date()
+      await admin.save()
+      const token = jwt.sign(
+        { adminId: admin._id, email: admin.email, type: 'global-admin', isOriginal: admin.isOriginal },
+        jwtSecret,
+        { expiresIn: '7d' },
+      )
+      return res.json({
+        success: true,
+        message: 'Global admin login successful',
+        token,
+        admin: {
+          id: admin._id,
+          email: admin.email,
+          isOriginal: admin.isOriginal,
+          appPremiumMode: admin.appPremiumMode,
+        },
+      })
+    }
+
+    if (!envEmail || !envPassword || normalizedEmail !== envEmail || password !== envPassword) {
       return res.status(401).json({ success: false, message: 'Invalid email or password' })
     }
 
-    // Issue a JWT for env-based admin. Use a sentinel adminId and mark as original.
     const token = jwt.sign(
       { adminId: 'env-admin', email: envEmail, type: 'global-admin', isOriginal: true },
       jwtSecret,

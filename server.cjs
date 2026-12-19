@@ -12,9 +12,10 @@ const UPLOADS_DIR = getUploadsDirectory();
 const requiredEnvironmentVariables = [
   'MONGODB_URI',
   'JWT_SECRET',
-  'GLOBAL_ADMIN_EMAIL',
-  'GLOBAL_ADMIN_PASSWORD',
 ];
+if (process.env.ELECTRON_IS_PACKAGED !== '1') {
+  requiredEnvironmentVariables.push('GLOBAL_ADMIN_EMAIL', 'GLOBAL_ADMIN_PASSWORD');
+}
 const missingEnvironmentVariables = requiredEnvironmentVariables.filter(
   (key) => !process.env[key]?.trim()
 );
@@ -84,7 +85,11 @@ String(process.env.CLIENT_URL || '').split(',').forEach(addAllowedOrigin);
 ].forEach((origin) => allowedOrigins.add(origin));
 
 const isAllowedOrigin = (origin) => isAllowedSocketOrigin(origin, allowedOrigins);
-const isAllowedHttpOrigin = (origin) => !origin || allowedOrigins.has(origin);
+const isAllowedHttpOrigin = (origin) => (
+  !origin
+  || origin === 'file://'
+  || allowedOrigins.has(origin)
+);
 
 const corsMethods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
 const corsOptions = {
