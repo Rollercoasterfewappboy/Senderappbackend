@@ -58,6 +58,13 @@ async function reconcileJobProgress(job) {
 async function lookupDomains(job, records, domains) {
   const { userId } = job;
   const found = new Map();
+  const recordsByDomain = new Map();
+  for (const record of records) {
+    if (!record.domain) continue;
+    const grouped = recordsByDomain.get(record.domain);
+    if (grouped) grouped.push(record);
+    else recordsByDomain.set(record.domain, [record]);
+  }
   const cachedEntries = await SorterCache.find({
     userId,
     domain: { $in: domains },
@@ -71,7 +78,7 @@ async function lookupDomains(job, records, domains) {
     const batch = uncached.slice(index, index + DNS_CONCURRENCY);
     const outcomes = await Promise.all(batch.map(async (domain) => {
       let outcome = await lookupDomainMx(domain);
-      const domainRecords = records.filter((record) => record.domain === domain);
+      const domainRecords = recordsByDomain.get(domain) || [];
       let completedRetries = domainRecords.reduce((highest, record) => Math.max(highest, record.networkRetryCount || 0), 0);
       const maxRetries = Number.isInteger(job.maxRetryAttempts) ? job.maxRetryAttempts : 3;
       const retryDelayMs = Number.isInteger(job.retryDelayMs) ? job.retryDelayMs : 500;
@@ -87,7 +94,8 @@ async function lookupDomains(job, records, domains) {
       }
       return outcome;
     }));
-    await Promise.all(outcomes.map(async (outcome) => {
+    const cacheOperations = [];
+    for (const outcome of outcomes) {
       const cacheEntry = {
         userId,
         domain: outcome.domain,
@@ -102,19 +110,17 @@ async function lookupDomains(job, records, domains) {
         definitionVersion: DEFINITION_VERSION,
       };
       if (!['Temporary DNS Failure', 'DNS Error'].includes(outcome.dnsStatus)) {
-        try {
-          await SorterCache.findOneAndUpdate(
-            { userId, domain: outcome.domain },
-            { $set: cacheEntry },
-            { upsert: true, new: true, setDefaultsOnInsert: true },
-          );
-        } catch (error) {
-          if (error.code !== 11000) throw error;
-          await SorterCache.updateOne({ userId, domain: outcome.domain }, { $set: cacheEntry });
-        }
+        cacheOperations.push({
+          updateOne: {
+            filter: { userId, domain: outcome.domain },
+            update: { $set: cacheEntry },
+            upsert: true,
+          },
+        });
       }
       found.set(outcome.domain, cacheEntry);
-    }));
+    }
+    if (cacheOperations.length) await SorterCache.bulkWrite(cacheOperations, { ordered: false });
   }
   return found;
 }

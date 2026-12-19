@@ -129,8 +129,8 @@ router.get('/network-diagnostics', authenticateToken, requireUser, requireVerifi
 
 router.post('/jobs', authenticateToken, requireUser, requireVerifierEntitlement, async (req, res) => {
   try {
-    const concurrency = Number(req.body?.concurrency ?? 2);
-    const delayMs = Number(req.body?.delayMs ?? 250);
+    const concurrency = Number(req.body?.concurrency ?? 5);
+    const delayMs = Number(req.body?.delayMs ?? 0);
     const maxRetryAttempts = Number(req.body?.maxRetryAttempts ?? 3);
     const retryDelayMs = Number(req.body?.retryDelayMs ?? 500);
     if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 5

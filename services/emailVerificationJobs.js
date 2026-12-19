@@ -41,6 +41,13 @@ async function reconcileVerificationProgress(job) {
 
 async function lookupBatchDomains(job, records, domainMemo) {
   const domains = [...new Set(records.map((record) => record.domain).filter((domain) => domain && !domainMemo.has(domain)))];
+  const recordsByDomain = new Map();
+  for (const record of records) {
+    if (!record.domain) continue;
+    const grouped = recordsByDomain.get(record.domain);
+    if (grouped) grouped.push(record);
+    else recordsByDomain.set(record.domain, [record]);
+  }
   let nextIndex = 0;
   const workerCount = Math.min(job.concurrency, domains.length);
   const workers = Array.from({ length: workerCount }, async () => {
@@ -48,7 +55,7 @@ async function lookupBatchDomains(job, records, domainMemo) {
       const domain = domains[nextIndex];
       nextIndex += 1;
       await pause(job.delayMs);
-      const domainRecords = records.filter((record) => record.domain === domain);
+      const domainRecords = recordsByDomain.get(domain) || [];
       const completedRetries = domainRecords.reduce((highest, record) => Math.max(highest, record.networkRetryCount || 0), 0);
       const maxRetries = Number.isInteger(job.maxRetryAttempts) ? job.maxRetryAttempts : 3;
       const retryDelayMs = Number.isInteger(job.retryDelayMs) ? job.retryDelayMs : 500;

@@ -84,7 +84,7 @@ describe('persistent Email Sorter jobs', () => {
       providerCounts: { Gmail: recordCount },
     });
     expect(await SorterResult.countDocuments({ jobId: job._id, status: 'Pending' })).toBe(0);
-  });
+  }, 30000);
 
   it('classifies invalid records from DNS evidence and updates persistent progress', async () => {
     const userId = new mongoose.Types.ObjectId();

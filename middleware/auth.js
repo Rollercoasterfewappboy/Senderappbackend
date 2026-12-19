@@ -3,6 +3,14 @@ const User = require('../models/User.js')
 const GlobalAdmin = require('../models/GlobalAdmin.js')
 const { normalizeIp, isPublicIp } = require('../utils/ipAddress.js')
 const AuthSession = require('../models/AuthSession.js')
+const crypto = require('crypto')
+
+const centralValidationCache = new Map()
+const CENTRAL_VALIDATION_CACHE_MS = Number(process.env.CENTRAL_VALIDATION_CACHE_MS || 30000)
+
+function getCentralValidationCacheKey(token) {
+  return crypto.createHash('sha256').update(token).digest('hex')
+}
 
 const normalizeIpRaw = normalizeIp
 const isPrivateIP = (ip) => {
@@ -77,6 +85,11 @@ const authenticateToken = async (req, res, next) => {
     const preliminary = jwt.decode(token);
     let decoded;
     if (process.env.CENTRAL_AUTH_VALIDATE_URL && preliminary?.sid) {
+      const cacheKey = getCentralValidationCacheKey(token);
+      const cached = centralValidationCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        decoded = { ...preliminary, userId: cached.userId || preliminary.userId };
+      } else {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 5000);
       let response;
@@ -94,7 +107,12 @@ const authenticateToken = async (req, res, next) => {
         return res.status(401).json({ message: 'Central authentication session is inactive or revoked' });
       }
       const validation = await response.json();
+      centralValidationCache.set(cacheKey, {
+        expiresAt: Date.now() + CENTRAL_VALIDATION_CACHE_MS,
+        userId: validation.userId || preliminary.userId,
+      });
       decoded = { ...preliminary, userId: validation.userId || preliminary.userId };
+      }
     } else {
       decoded = jwt.verify(token, process.env.JWT_SECRET);
     }
