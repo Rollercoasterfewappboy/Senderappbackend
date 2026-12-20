@@ -54,6 +54,8 @@ const SendingJobSchema = new mongoose.Schema({
   retryingCount: { type: Number, default: 0 },
   cancelledCount: { type: Number, default: 0 },
   smtpSettingsSnapshot: { type: mongoose.Schema.Types.Mixed, default: undefined },
+  smtpSelectionMode: { type: String, enum: ['auto', 'single'], default: 'auto' },
+  smtpConfigId: { type: String, default: null },
   payload: { type: mongoose.Schema.Types.Mixed, required: true },
   recipients: [RecipientSchema],
   workers: [{

@@ -6,7 +6,7 @@ const SorterCache = require('../models/SorterCache.js');
 const { authenticateToken, requireUser } = require('../middleware/auth.js');
 const { DEFINITION_VERSION, PROVIDER_DEFINITIONS, lookupDomainMx, normalizeEmailAddress } = require('../services/emailSorter.js');
 const { PRODUCT_ID, redeemProductLicense, requireProductEntitlement } = require('../services/sorterLicensing.js');
-const { startSorterJob } = require('../services/sorterJobs.js');
+const { cancelSorterJob, startSorterJob } = require('../services/sorterJobs.js');
 const { findActiveGlobalLicense } = require('../services/globalLicensing.js');
 
 const router = express.Router();
@@ -299,13 +299,20 @@ router.post('/jobs/:id/:action', authenticateToken, requireUser, requireSorterEn
       updated = await SorterJob.findOneAndUpdate({ _id: job._id, userId: req.user._id, status: job.status }, { $set: { status: 'Processing', networkStatus: 'Resuming', error: null } }, { new: true });
       if (updated) startSorterJob(updated._id);
     } else if (action === 'cancel' && ['Pending', 'Paused'].includes(job.status)) {
-      updated = await SorterJob.findOneAndUpdate({ _id: job._id, userId: req.user._id, status: job.status }, { $set: { status: 'Cancelled' } }, { new: true });
+      updated = await SorterJob.findOneAndUpdate(
+        { _id: job._id, userId: req.user._id, status: job.status },
+        { $set: { status: 'Cancelled', networkStatus: null } },
+        { new: true },
+      );
     } else if (action === 'cancel' && ['Processing', 'Pause Requested'].includes(job.status)) {
       updated = await SorterJob.findOneAndUpdate({ _id: job._id, userId: req.user._id, status: job.status }, { $set: { status: 'Cancellation Requested' } }, { new: true });
+    } else if (action === 'cancel' && job.status === 'Cancellation Requested') {
+      updated = job;
     } else {
       return res.status(409).json({ success: false, error: `Cannot ${action} a task in ${job.status} state.` });
     }
     if (!updated) return res.status(409).json({ success: false, error: 'Sorter task changed state. Refresh and retry.' });
+    if (action === 'cancel') cancelSorterJob(updated._id);
     return res.json({ success: true, job: updated });
   } catch (error) {
     console.error(`[Email Sorter] Failed to ${action} job:`, error);

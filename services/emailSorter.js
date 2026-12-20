@@ -88,23 +88,49 @@ function classifyMx(domain, mxRecords) {
   };
 }
 
-function withTimeout(promise, timeoutMs) {
-  let timer;
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        const error = new Error('DNS MX lookup timed out');
-        error.code = 'ETIMEDOUT';
-        reject(error);
-      }, timeoutMs);
-    }),
-  ]).finally(() => clearTimeout(timer));
+function createAbortError() {
+  const error = new Error('DNS MX lookup was cancelled');
+  error.code = 'ABORT_ERR';
+  return error;
 }
 
-async function lookupDomainMx(domain, timeoutMs = 5000) {
+function withTimeout(promise, timeoutMs, onInterrupt, signal) {
+  let timer;
+  let abortHandler;
+  const interrupted = new Promise((_, reject) => {
+    if (signal?.aborted) {
+      onInterrupt();
+      reject(createAbortError());
+      return;
+    }
+    if (signal) {
+      abortHandler = () => {
+        onInterrupt();
+        reject(createAbortError());
+      };
+      signal.addEventListener('abort', abortHandler, { once: true });
+    }
+    timer = setTimeout(() => {
+      onInterrupt();
+      const error = new Error('DNS MX lookup timed out');
+      error.code = 'ETIMEDOUT';
+      reject(error);
+    }, timeoutMs);
+  });
+  return Promise.race([
+    promise,
+    interrupted,
+  ]).finally(() => {
+    clearTimeout(timer);
+    if (abortHandler) signal.removeEventListener('abort', abortHandler);
+  });
+}
+
+async function lookupDomainMx(domain, timeoutMs = 5000, signal) {
+  if (signal?.aborted) throw createAbortError();
+  const resolver = new dns.Resolver();
   try {
-    const records = await withTimeout(dns.resolveMx(domain), timeoutMs);
+    const records = await withTimeout(resolver.resolveMx(domain), timeoutMs, () => resolver.cancel(), signal);
     const mxRecords = records
       .map((record) => ({ exchange: String(record.exchange || '').toLowerCase().replace(/\.$/, ''), priority: Number(record.priority) }))
       .sort((left, right) => left.priority - right.priority);
@@ -122,6 +148,7 @@ async function lookupDomainMx(domain, timeoutMs = 5000) {
       ...classifyMx(domain, mxRecords),
     };
   } catch (error) {
+    if (signal?.aborted || error?.code === 'ABORT_ERR') throw error;
     const code = error?.code || '';
     const temporary = ['EAI_AGAIN', 'ETIMEOUT', 'ETIMEDOUT', 'ECONNREFUSED', 'ESERVFAIL'].includes(code);
     const notFound = ['ENOTFOUND', 'ENODATA', 'NXDOMAIN'].includes(code);

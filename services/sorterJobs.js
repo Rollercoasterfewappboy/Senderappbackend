@@ -3,7 +3,7 @@ const SorterResult = require('../models/SorterResult.js');
 const SorterCache = require('../models/SorterCache.js');
 const { DEFINITION_VERSION, lookupDomainMx } = require('./emailSorter.js');
 
-const activeJobs = new Set();
+const activeJobs = new Map();
 const BATCH_SIZE = 250;
 const DNS_CONCURRENCY = 5;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -14,8 +14,49 @@ function isTemporaryNetworkError(error) {
     || ['MongoNetworkError', 'MongoServerSelectionError', 'MongooseServerSelectionError'].includes(error?.name);
 }
 
-function wait(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function createCancellationError() {
+  const error = new Error('Sorter task cancellation requested');
+  error.code = 'ABORT_ERR';
+  return error;
+}
+
+function throwIfCancelled(signal) {
+  if (signal.aborted) throw createCancellationError();
+}
+
+async function throwIfCancellationRequested(jobId, controller) {
+  throwIfCancelled(controller.signal);
+  const currentJob = await SorterJob.findById(jobId).select('status').lean();
+  if (currentJob?.status === 'Cancellation Requested') {
+    controller.abort();
+    throw createCancellationError();
+  }
+}
+
+function wait(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(createCancellationError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createCancellationError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function waitForRetry(jobId, ms, controller) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    await throwIfCancellationRequested(jobId, controller);
+    await wait(Math.min(250, deadline - Date.now()), controller.signal);
+  }
 }
 
 async function setNetworkStatus(jobId, status) {
@@ -25,7 +66,11 @@ async function setNetworkStatus(jobId, status) {
   );
 }
 
-async function reconcileJobProgress(job) {
+async function reconcileJobProgress(job, signal) {
+  if (signal) throwIfCancelled(signal);
+  const hasCompletedResults = await SorterResult.exists({ jobId: job._id, status: { $ne: 'Pending' } });
+  if (!hasCompletedResults) return;
+  if (signal) throwIfCancelled(signal);
   const grouped = await SorterResult.aggregate([
     { $match: { jobId: job._id } },
     {
@@ -52,10 +97,12 @@ async function reconcileJobProgress(job) {
       }
     }
   }
+  if (signal) throwIfCancelled(signal);
   await SorterJob.updateOne({ _id: job._id, status: 'Processing' }, { $set: progress });
 }
 
-async function lookupDomains(job, records, domains) {
+async function lookupDomains(job, records, domains, controller) {
+  const { signal } = controller;
   const { userId } = job;
   const found = new Map();
   const recordsByDomain = new Map();
@@ -75,25 +122,39 @@ async function lookupDomains(job, records, domains) {
   const uncached = domains.filter((domain) => !found.has(domain));
 
   for (let index = 0; index < uncached.length; index += DNS_CONCURRENCY) {
+    await throwIfCancellationRequested(job._id, controller);
     const batch = uncached.slice(index, index + DNS_CONCURRENCY);
-    const outcomes = await Promise.all(batch.map(async (domain) => {
-      let outcome = await lookupDomainMx(domain);
+    const outcomePromises = batch.map(async (domain) => {
+      await throwIfCancellationRequested(job._id, controller);
+      let outcome = await lookupDomainMx(domain, undefined, signal);
+      await throwIfCancellationRequested(job._id, controller);
       const domainRecords = recordsByDomain.get(domain) || [];
       let completedRetries = domainRecords.reduce((highest, record) => Math.max(highest, record.networkRetryCount || 0), 0);
       const maxRetries = Number.isInteger(job.maxRetryAttempts) ? job.maxRetryAttempts : 3;
       const retryDelayMs = Number.isInteger(job.retryDelayMs) ? job.retryDelayMs : 500;
       while (['Temporary DNS Failure', 'DNS Error'].includes(outcome.dnsStatus) && completedRetries < maxRetries) {
+        await throwIfCancellationRequested(job._id, controller);
         await SorterResult.updateMany(
           { jobId: job._id, domain, status: 'Pending' },
           { $inc: { networkRetryCount: 1 } },
         );
         completedRetries += 1;
         await setNetworkStatus(job._id, 'Retrying');
-        await wait(Math.min(30000, retryDelayMs * (2 ** Math.min(completedRetries - 1, 5))));
-        outcome = await lookupDomainMx(domain);
+        await waitForRetry(job._id, Math.min(30000, retryDelayMs * (2 ** Math.min(completedRetries - 1, 5))), controller);
+        await throwIfCancellationRequested(job._id, controller);
+        outcome = await lookupDomainMx(domain, undefined, signal);
+        await throwIfCancellationRequested(job._id, controller);
       }
       return outcome;
-    }));
+    });
+    let outcomes;
+    try {
+      outcomes = await Promise.all(outcomePromises);
+    } catch (error) {
+      if (signal.aborted || error?.code === 'ABORT_ERR') await Promise.allSettled(outcomePromises);
+      throw error;
+    }
+    await throwIfCancellationRequested(job._id, controller);
     const cacheOperations = [];
     for (const outcome of outcomes) {
       const cacheEntry = {
@@ -128,15 +189,20 @@ async function lookupDomains(job, records, domains) {
 async function runSorterJob(jobId) {
   const jobKey = String(jobId);
   if (activeJobs.has(jobKey)) return;
-  activeJobs.add(jobKey);
+  const controller = new AbortController();
+  activeJobs.set(jobKey, controller);
   try {
     const initialJob = await SorterJob.findById(jobId);
-    if (initialJob?.status === 'Processing') await reconcileJobProgress(initialJob);
+    if (initialJob?.status === 'Processing') await reconcileJobProgress(initialJob, controller.signal);
     while (true) {
       const job = await SorterJob.findById(jobId);
       if (!job) return;
       if (job.status === 'Cancellation Requested') {
-        await SorterJob.updateOne({ _id: jobId, status: 'Cancellation Requested' }, { $set: { status: 'Cancelled' } });
+        controller.abort();
+        await SorterJob.updateOne(
+          { _id: jobId, status: 'Cancellation Requested' },
+          { $set: { status: 'Cancelled', networkStatus: null } },
+        );
         return;
       }
       if (job.status === 'Pause Requested') {
@@ -157,7 +223,8 @@ async function runSorterJob(jobId) {
       }
 
       const domains = [...new Set(records.map((record) => record.domain).filter(Boolean))];
-      const domainResults = await lookupDomains(job, records, domains);
+      const domainResults = await lookupDomains(job, records, domains, controller);
+      await throwIfCancellationRequested(jobId, controller);
       const operations = records.map((record) => {
         if (!record.domain) {
           return {
@@ -217,6 +284,14 @@ async function runSorterJob(jobId) {
       await setNetworkStatus(jobId, null);
     }
   } catch (error) {
+    const currentJob = await SorterJob.findById(jobId).select('status').lean().catch(() => null);
+    if (controller.signal.aborted || error?.code === 'ABORT_ERR' || currentJob?.status === 'Cancellation Requested') {
+      await SorterJob.updateOne(
+        { _id: jobId, status: 'Cancellation Requested' },
+        { $set: { status: 'Cancelled', networkStatus: null } },
+      );
+      return;
+    }
     console.error('[Email Sorter] Job processing failed:', error);
     if (isTemporaryNetworkError(error)) {
       await SorterJob.updateOne(
@@ -230,7 +305,7 @@ async function runSorterJob(jobId) {
       );
     }
   } finally {
-    activeJobs.delete(jobKey);
+    if (activeJobs.get(jobKey) === controller) activeJobs.delete(jobKey);
   }
 }
 
@@ -238,12 +313,21 @@ function startSorterJob(jobId) {
   setImmediate(() => runSorterJob(jobId));
 }
 
-async function recoverSorterJobs() {
-  const result = await SorterJob.updateMany(
-    { status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
-    { $set: { status: 'Paused', networkStatus: 'Reconnecting', error: 'Interrupted by application restart; saved results are preserved and pending records can resume.' } },
-  );
-  return result.modifiedCount || 0;
+function cancelSorterJob(jobId) {
+  const controller = activeJobs.get(String(jobId));
+  if (controller && !controller.signal.aborted) controller.abort();
 }
 
-module.exports = { recoverSorterJobs, reconcileJobProgress, runSorterJob, startSorterJob };
+async function recoverSorterJobs() {
+  const cancelled = await SorterJob.updateMany(
+    { status: 'Cancellation Requested' },
+    { $set: { status: 'Cancelled', networkStatus: null } },
+  );
+  const result = await SorterJob.updateMany(
+    { status: { $in: ['Processing', 'Pause Requested'] } },
+    { $set: { status: 'Paused', networkStatus: 'Reconnecting', error: 'Interrupted by application restart; saved results are preserved and pending records can resume.' } },
+  );
+  return (cancelled.modifiedCount || 0) + (result.modifiedCount || 0);
+}
+
+module.exports = { cancelSorterJob, recoverSorterJobs, reconcileJobProgress, runSorterJob, startSorterJob };

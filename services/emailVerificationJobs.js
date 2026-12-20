@@ -2,8 +2,9 @@ const EmailVerificationJob = require('../models/EmailVerificationJob.js');
 const EmailVerificationResult = require('../models/EmailVerificationResult.js');
 const { classifyEmailAddress, lookupDomainMxWithRetry } = require('./emailVerifier.js');
 
-const activeJobs = new Set();
+const activeJobs = new Map();
 const BATCH_SIZE = 100;
+const DNS_RETRYABLE_STATUSES = new Set(['Temporary DNS Failure', 'DNS Error']);
 const COUNTER_BY_STATUS = {
   Valid: 'valid',
   Invalid: 'invalid',
@@ -18,11 +19,52 @@ function isTemporaryNetworkError(error) {
     || ['MongoNetworkError', 'MongoServerSelectionError', 'MongooseServerSelectionError'].includes(error?.name);
 }
 
-function pause(ms) {
-  return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
+function createCancellationError() {
+  const error = new Error('Verification cancellation requested');
+  error.code = 'ABORT_ERR';
+  return error;
 }
 
-async function reconcileVerificationProgress(job) {
+function throwIfCancelled(signal) {
+  if (signal.aborted) throw createCancellationError();
+}
+
+function pause(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(createCancellationError());
+      return;
+    }
+    if (ms <= 0) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createCancellationError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function throwIfCancellationRequested(jobId, controller) {
+  throwIfCancelled(controller.signal);
+  const currentJob = await EmailVerificationJob.findById(jobId).select('status').lean();
+  if (currentJob?.status === 'Cancellation Requested') {
+    controller.abort();
+    throw createCancellationError();
+  }
+}
+
+async function reconcileVerificationProgress(job, signal) {
+  if (signal) throwIfCancelled(signal);
+  const hasCompletedResults = await EmailVerificationResult.exists({ jobId: job._id, status: { $ne: 'Pending' } });
+  if (!hasCompletedResults) return;
+  if (signal) throwIfCancelled(signal);
   const grouped = await EmailVerificationResult.aggregate([
     { $match: { jobId: job._id } },
     { $group: { _id: '$status', count: { $sum: 1 } } },
@@ -33,13 +75,15 @@ async function reconcileVerificationProgress(job) {
     progress.processed += count;
     if (COUNTER_BY_STATUS[status]) progress[COUNTER_BY_STATUS[status]] += count;
   }
+  if (signal) throwIfCancelled(signal);
   await EmailVerificationJob.updateOne(
     { _id: job._id, status: 'Processing' },
     { $set: progress },
   );
 }
 
-async function lookupBatchDomains(job, records, domainMemo) {
+async function lookupBatchDomains(job, records, domainMemo, controller) {
+  const { signal } = controller;
   const domains = [...new Set(records.map((record) => record.domain).filter((domain) => domain && !domainMemo.has(domain)))];
   const recordsByDomain = new Map();
   for (const record of records) {
@@ -52,9 +96,11 @@ async function lookupBatchDomains(job, records, domainMemo) {
   const workerCount = Math.min(job.concurrency, domains.length);
   const workers = Array.from({ length: workerCount }, async () => {
     while (nextIndex < domains.length) {
+      await throwIfCancellationRequested(job._id, controller);
       const domain = domains[nextIndex];
       nextIndex += 1;
-      await pause(job.delayMs);
+      await pause(job.delayMs, signal);
+      await throwIfCancellationRequested(job._id, controller);
       const domainRecords = recordsByDomain.get(domain) || [];
       const completedRetries = domainRecords.reduce((highest, record) => Math.max(highest, record.networkRetryCount || 0), 0);
       const maxRetries = Number.isInteger(job.maxRetryAttempts) ? job.maxRetryAttempts : 3;
@@ -62,7 +108,17 @@ async function lookupBatchDomains(job, records, domainMemo) {
       domainMemo.set(domain, await lookupDomainMxWithRetry(domain, {
         maxRetries: Math.max(0, maxRetries - completedRetries),
         retryDelayMs,
+        signal,
+        shouldCancel: async () => {
+          const currentJob = await EmailVerificationJob.findById(job._id).select('status').lean();
+          if (currentJob?.status === 'Cancellation Requested') {
+            controller.abort();
+            return true;
+          }
+          return false;
+        },
         onRetry: async () => {
+          await throwIfCancellationRequested(job._id, controller);
           await EmailVerificationResult.updateMany(
             { jobId: job._id, domain, status: 'Pending' },
             { $inc: { networkRetryCount: 1 } },
@@ -73,24 +129,35 @@ async function lookupBatchDomains(job, records, domainMemo) {
           );
         },
       }));
+      throwIfCancelled(signal);
     }
   });
-  await Promise.all(workers);
+  try {
+    await Promise.all(workers);
+  } catch (error) {
+    if (signal.aborted || error?.code === 'ABORT_ERR') await Promise.allSettled(workers);
+    throw error;
+  }
 }
 
 async function runEmailVerificationJob(jobId) {
   const jobKey = String(jobId);
   if (activeJobs.has(jobKey)) return;
-  activeJobs.add(jobKey);
+  const controller = new AbortController();
+  activeJobs.set(jobKey, controller);
   try {
     const initialJob = await EmailVerificationJob.findById(jobId);
-    if (initialJob?.status === 'Processing') await reconcileVerificationProgress(initialJob);
+    if (initialJob?.status === 'Processing') await reconcileVerificationProgress(initialJob, controller.signal);
 
     while (true) {
       const job = await EmailVerificationJob.findById(jobId);
       if (!job) return;
       if (job.status === 'Cancellation Requested') {
-        await EmailVerificationJob.updateOne({ _id: jobId, status: 'Cancellation Requested' }, { $set: { status: 'Cancelled' } });
+        controller.abort();
+        await EmailVerificationJob.updateOne(
+          { _id: jobId, status: 'Cancellation Requested' },
+          { $set: { status: 'Cancelled', networkStatus: null } },
+        );
         return;
       }
       if (job.status === 'Pause Requested') {
@@ -116,7 +183,8 @@ async function runEmailVerificationJob(jobId) {
       }
 
       const domainMemo = new Map();
-      await lookupBatchDomains(job, records, domainMemo);
+      await lookupBatchDomains(job, records, domainMemo, controller);
+      await throwIfCancellationRequested(jobId, controller);
       const operations = records.map((record) => {
         const verification = classifyEmailAddress(
           record.originalEmail,
@@ -148,6 +216,14 @@ async function runEmailVerificationJob(jobId) {
       );
     }
   } catch (error) {
+    const currentJob = await EmailVerificationJob.findById(jobId).select('status').lean().catch(() => null);
+    if (controller.signal.aborted || error?.code === 'ABORT_ERR' || currentJob?.status === 'Cancellation Requested') {
+      await EmailVerificationJob.updateOne(
+        { _id: jobId, status: 'Cancellation Requested' },
+        { $set: { status: 'Cancelled', networkStatus: null } },
+      );
+      return;
+    }
     console.error('[Advanced Email Verifier] Job processing failed:', error);
     if (isTemporaryNetworkError(error)) {
       await EmailVerificationJob.updateOne(
@@ -161,7 +237,7 @@ async function runEmailVerificationJob(jobId) {
       );
     }
   } finally {
-    activeJobs.delete(jobKey);
+    if (activeJobs.get(jobKey) === controller) activeJobs.delete(jobKey);
   }
 }
 
@@ -169,15 +245,25 @@ function startEmailVerificationJob(jobId) {
   setImmediate(() => runEmailVerificationJob(jobId));
 }
 
+function cancelEmailVerificationJob(jobId) {
+  const controller = activeJobs.get(String(jobId));
+  if (controller && !controller.signal.aborted) controller.abort();
+}
+
 async function recoverEmailVerificationJobs() {
+  const cancelled = await EmailVerificationJob.updateMany(
+    { status: 'Cancellation Requested' },
+    { $set: { status: 'Cancelled', networkStatus: null } },
+  );
   const result = await EmailVerificationJob.updateMany(
-    { status: { $in: ['Processing', 'Pause Requested', 'Cancellation Requested'] } },
+    { status: { $in: ['Processing', 'Pause Requested'] } },
     { $set: { status: 'Paused', networkStatus: 'Reconnecting', error: 'Interrupted by application restart; saved results are preserved and pending addresses can resume.' } },
   );
-  return result.modifiedCount || 0;
+  return (cancelled.modifiedCount || 0) + (result.modifiedCount || 0);
 }
 
 module.exports = {
+  cancelEmailVerificationJob,
   recoverEmailVerificationJobs,
   reconcileVerificationProgress,
   runEmailVerificationJob,

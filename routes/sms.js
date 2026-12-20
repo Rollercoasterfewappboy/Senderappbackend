@@ -6,7 +6,7 @@ const smsPlaceholderService = require('../services/smsPlaceholderService.js');
 const { normalizePhone, sendSmsWithProvider } = require('../utils/smsProviders.js');
 const { createOperationController, createOperationRegistry } = require('../utils/operationController.js');
 const SendingJob = require('../models/SendingJob.js');
-const { startSendingJob } = require('../services/sendingJobs.js');
+const { startSendingJob, cancelSendingJob } = require('../services/sendingJobs.js');
 const { SENDER_PRODUCT_ID, requireProductEntitlement } = require('../services/sorterLicensing.js');
 
 const router = express.Router();
@@ -206,12 +206,9 @@ router.post('/cancel', authenticateToken, requireUser, async (req, res) => {
       const job = await SendingJob.findOne({ _id: jobId, userId });
       if (!job) return res.status(404).json({ success: false, error: 'Sending job not found' });
       if (!['Completed', 'Failed', 'Cancelled', 'Partially Cancelled'].includes(job.status)) {
-        job.cancellationRequested = true;
-        job.cancellationRequestedAt = new Date();
-        job.status = 'Cancellation Requested';
-        await job.save();
+        await cancelSendingJob(job._id);
       }
-      return res.json({ success: true, cancellationRequested: true, job });
+      return res.json({ success: true, cancellationRequested: true, job: await SendingJob.findById(job._id) });
     }
     const controller = operationRegistry.get(String(userId));
     if (!controller) {

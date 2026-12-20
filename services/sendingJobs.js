@@ -671,16 +671,24 @@ async function processEmailJob(jobId) {
     }
 
     const providerDoc = await EmailProvider.findOne({ userId: job.userId });
-    const firstEnabledSmtp = providerDoc?.provider === 'smtp'
-      ? (Array.isArray(providerDoc.smtp)
-        ? providerDoc.smtp.find(config => config.enabled !== false)
-        : providerDoc.smtp)
-      : null;
-    const smtpConfig = normalizeSmtpConfig(
-      job.smtpSettingsSnapshot?.provider === 'smtp' && job.smtpSettingsSnapshot?.smtp
-        ? job.smtpSettingsSnapshot.smtp
-        : firstEnabledSmtp || {}
-    );
+    const snapshot = job.smtpSettingsSnapshot;
+    const snapshotConfigs = snapshot?.provider === 'smtp' && Array.isArray(snapshot.smtpConfigs)
+      ? snapshot.smtpConfigs
+      : snapshot?.provider === 'smtp' && snapshot.smtp
+        ? [snapshot.smtp]
+        : [];
+    const providerConfigs = providerDoc?.provider === 'smtp'
+      ? (Array.isArray(providerDoc.smtp) ? providerDoc.smtp : providerDoc.smtp ? [providerDoc.smtp] : [])
+      : [];
+    const autoRotate = snapshot?.rotationMode === 'auto' || (!snapshot?.smtpConfigId && snapshotConfigs.length > 0);
+    const enabledConfigs = (snapshotConfigs.length ? snapshotConfigs : providerConfigs)
+      .filter(config => config && config.enabled !== false)
+      .map(config => normalizeSmtpConfig(config));
+    if (enabledConfigs.length === 0) {
+      throw new Error('No enabled SMTP configurations are available.');
+    }
+    const rotationConfigs = autoRotate ? enabledConfigs : [enabledConfigs.find(config => String(config._id) === String(snapshot?.smtpConfigId)) || enabledConfigs[0]];
+    const smtpConfig = normalizeSmtpConfig(rotationConfigs[0]);
     const configuredThreads = smtpConfig.multithreadingEnabled ? smtpConfig.threadCount : 1;
     const maxConnections = smtpConfig.maxConcurrentConnections;
     const jobContext = { userId: job.userId, payload: job.payload };
@@ -906,8 +914,15 @@ async function processEmailJob(jobId) {
               const isSmtpProvider = providerDoc.provider === 'smtp';
               if (!isSmtpProvider) submissionTracker.started();
               try {
+                const rotationIndex = autoRotate
+                  ? (Number(recipient.recipientOrdinal) || 0) % rotationConfigs.length
+                  : 0;
+                const activeSmtpConfig = normalizeSmtpConfig(rotationConfigs[rotationIndex]);
+                const sendProviderDoc = providerDoc.provider === 'smtp'
+                  ? { ...providerDoc.toObject(), smtp: [activeSmtpConfig] }
+                  : providerDoc;
                 result = await sendEmailWithProvider({
-                  providerDoc,
+                  providerDoc: sendProviderDoc,
                   to: [recipient.recipient],
                   bcc: [],
                   subject: renderedPayload.subject,

@@ -63,22 +63,100 @@ function isTemporaryDnsError(code) {
   return ['EAI_AGAIN', 'ETIMEOUT', 'ETIMEDOUT', 'ECONNREFUSED', 'ESERVFAIL'].includes(code);
 }
 
-function withTimeout(promise, timeoutMs = DNS_TIMEOUT_MS) {
-  let timer;
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => {
-      timer = setTimeout(() => reject(Object.assign(new Error('DNS query timed out'), { code: 'ETIMEDOUT' })), timeoutMs);
-    }),
-  ]).finally(() => clearTimeout(timer));
+function createAbortError() {
+  const error = new Error('DNS verification was cancelled');
+  error.code = 'ABORT_ERR';
+  return error;
 }
 
-async function safeResolve(resolve) {
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw createAbortError();
+}
+
+function wait(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError());
+      return;
+    }
+    if (ms <= 0) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function waitForRetry(ms, options) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    throwIfAborted(options.signal);
+    if (options.shouldCancel && await options.shouldCancel()) throw createAbortError();
+    await wait(Math.min(250, deadline - Date.now()), options.signal);
+  }
+}
+
+function withTimeout(promise, timeoutMs = DNS_TIMEOUT_MS, signal, onInterrupt = () => {}) {
+  let timer;
+  let abortHandler;
+  const interrupted = new Promise((_, reject) => {
+    if (signal?.aborted) {
+      onInterrupt();
+      reject(createAbortError());
+      return;
+    }
+    if (signal) {
+      abortHandler = () => {
+        onInterrupt();
+        reject(createAbortError());
+      };
+      signal.addEventListener('abort', abortHandler, { once: true });
+    }
+    timer = setTimeout(() => {
+      onInterrupt();
+      reject(Object.assign(new Error('DNS query timed out'), { code: 'ETIMEDOUT' }));
+    }, timeoutMs);
+  });
+  return Promise.race([
+    promise,
+    interrupted,
+  ]).finally(() => {
+    clearTimeout(timer);
+    if (abortHandler) signal.removeEventListener('abort', abortHandler);
+  });
+}
+
+async function safeResolve(resolve, signal) {
+  const resolver = new dns.Resolver();
   try {
-    const records = await withTimeout(Promise.resolve().then(resolve));
+    throwIfAborted(signal);
+    const records = await withTimeout(
+      Promise.resolve().then(() => resolve(resolver)),
+      DNS_TIMEOUT_MS,
+      signal,
+      () => resolver.cancel(),
+    );
     return { records, errorCode: null };
   } catch (error) {
+    if (signal?.aborted || error?.code === 'ABORT_ERR') throw error;
     return { records: [], errorCode: error?.code || 'UNKNOWN' };
+  }
+}
+
+async function allOrWaitForCancellation(promises, signal) {
+  try {
+    return await Promise.all(promises);
+  } catch (error) {
+    if (signal?.aborted || error?.code === 'ABORT_ERR') await Promise.allSettled(promises);
+    throw error;
   }
 }
 
@@ -103,27 +181,28 @@ function rememberDomain(domain, outcome, ttlMs) {
   DNS_CACHE.set(domain, { outcome, expiresAt: Date.now() + ttlMs });
 }
 
-async function resolveDomainOnce(domain) {
-  const mxOutcome = await lookupDomainMx(domain);
-  const [a, aaaa, cname] = await Promise.all([
-    safeResolve(() => dns.resolve4(domain, { ttl: true })),
-    safeResolve(() => dns.resolve6(domain, { ttl: true })),
-    safeResolve(() => dns.resolveCname(domain)),
-  ]);
+async function resolveDomainOnce(domain, signal) {
+  throwIfAborted(signal);
+  const mxOutcome = await lookupDomainMx(domain, DNS_TIMEOUT_MS, signal);
+  const [a, aaaa, cname] = await allOrWaitForCancellation([
+    safeResolve((resolver) => resolver.resolve4(domain, { ttl: true }), signal),
+    safeResolve((resolver) => resolver.resolve6(domain, { ttl: true }), signal),
+    safeResolve((resolver) => resolver.resolveCname(domain), signal),
+  ], signal);
   const dnsRecords = {
     a: a.records,
     aaaa: aaaa.records,
     cname: cname.records,
     mxTargets: [],
   };
-  const mxTargetResolution = await Promise.all((mxOutcome.mxRecords || [])
+  const mxTargetResolution = await allOrWaitForCancellation((mxOutcome.mxRecords || [])
     .filter((record) => record.exchange)
     .slice(0, 2)
     .map(async (record) => {
-      const [ipv4, ipv6] = await Promise.all([
-        safeResolve(() => dns.resolve4(record.exchange, { ttl: true })),
-        safeResolve(() => dns.resolve6(record.exchange, { ttl: true })),
-      ]);
+      const [ipv4, ipv6] = await allOrWaitForCancellation([
+        safeResolve((resolver) => resolver.resolve4(record.exchange, { ttl: true }), signal),
+        safeResolve((resolver) => resolver.resolve6(record.exchange, { ttl: true }), signal),
+      ], signal);
       const addresses = [
         ...ipv4.records.map((item) => typeof item === 'string' ? item : item.address),
         ...ipv6.records.map((item) => typeof item === 'string' ? item : item.address),
@@ -139,7 +218,7 @@ async function resolveDomainOnce(domain) {
       };
       dnsRecords.mxTargets.push(target);
       return target;
-    }));
+    }), signal);
 
   const hasAddressRecord = dnsRecords.a.length > 0 || dnsRecords.aaaa.length > 0;
   const hasDnsData = Boolean(
@@ -324,6 +403,7 @@ function classifyEmailAddress(value, mxOutcome) {
 }
 
 async function resolveDomain(domain, options = {}) {
+  throwIfAborted(options.signal);
   const cached = DNS_CACHE.get(domain);
   if (cached && cached.expiresAt > Date.now()) return cached.outcome;
   if (cached) DNS_CACHE.delete(domain);
@@ -336,12 +416,14 @@ async function resolveDomain(domain, options = {}) {
     : 250;
   let outcome;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    outcome = await resolveDomainOnce(domain);
+    throwIfAborted(options.signal);
+    outcome = await resolveDomainOnce(domain, options.signal);
+    throwIfAborted(options.signal);
     if (!['Temporary DNS Failure', 'DNS Error'].includes(outcome.mxStatus || outcome.dnsStatus)) break;
     if (attempt >= maxRetries) break;
     if (options.onRetry) await options.onRetry(attempt + 1, outcome);
     if (retryDelayMs) {
-      await new Promise((resolve) => setTimeout(resolve, Math.min(30000, retryDelayMs * (2 ** Math.min(attempt, 5)))));
+      await waitForRetry(Math.min(30000, retryDelayMs * (2 ** Math.min(attempt, 5))), options);
     }
   }
 

@@ -9,7 +9,7 @@ const {
   requireProductEntitlement,
 } = require('../services/sorterLicensing.js');
 const { normalizeEmailAddress } = require('../services/emailSorter.js');
-const { startEmailVerificationJob } = require('../services/emailVerificationJobs.js');
+const { cancelEmailVerificationJob, startEmailVerificationJob } = require('../services/emailVerificationJobs.js');
 const { findActiveGlobalLicense } = require('../services/globalLicensing.js');
 const { getVerifierNetworkDiagnostics } = require('../services/verifierNetworkDiagnostics.js');
 
@@ -377,7 +377,7 @@ router.post('/jobs/:id/:action', authenticateToken, requireUser, requireVerifier
     } else if (action === 'cancel' && ['Pending', 'Paused'].includes(job.status)) {
       updated = await EmailVerificationJob.findOneAndUpdate(
         { _id: job._id, userId: req.user._id, status: job.status },
-        { $set: { status: 'Cancelled' } },
+        { $set: { status: 'Cancelled', networkStatus: null } },
         { new: true },
       );
     } else if (action === 'cancel' && ['Processing', 'Pause Requested'].includes(job.status)) {
@@ -386,10 +386,13 @@ router.post('/jobs/:id/:action', authenticateToken, requireUser, requireVerifier
         { $set: { status: 'Cancellation Requested' } },
         { new: true },
       );
+    } else if (action === 'cancel' && job.status === 'Cancellation Requested') {
+      updated = job;
     } else {
       return res.status(409).json({ success: false, error: `Cannot ${action} a job in ${job.status} state.` });
     }
     if (!updated) return res.status(409).json({ success: false, error: 'Verification job changed state. Refresh and retry.' });
+    if (action === 'cancel') cancelEmailVerificationJob(updated._id);
     return res.json({ success: true, job: updated });
   } catch (error) {
     console.error(`[Advanced Email Verifier] Failed to ${action} job:`, error);

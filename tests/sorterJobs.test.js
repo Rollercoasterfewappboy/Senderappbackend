@@ -5,7 +5,7 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 
 const require = createRequire(import.meta.url);
 const emailSorter = require('../services/emailSorter.js');
-vi.spyOn(emailSorter, 'lookupDomainMx').mockImplementation(async (domain) => domain === 'gmail.com' ? ({
+const defaultLookup = async (domain) => domain === 'gmail.com' ? ({
     domain,
     mxRecords: [{ exchange: 'gmail-smtp-in.l.google.com', priority: 5 }],
     dnsStatus: 'Valid MX Found',
@@ -21,12 +21,13 @@ vi.spyOn(emailSorter, 'lookupDomainMx').mockImplementation(async (domain) => dom
     providerCategory: null,
     confidence: 'Unknown',
     evidence: 'DNS does not provide an MX answer for this domain.',
-  }));
+  });
+vi.spyOn(emailSorter, 'lookupDomainMx').mockImplementation(defaultLookup);
 
 const SorterJob = require('../models/SorterJob.js');
 const SorterResult = require('../models/SorterResult.js');
 const SorterCache = require('../models/SorterCache.js');
-const { runSorterJob } = require('../services/sorterJobs.js');
+const { cancelSorterJob, recoverSorterJobs, runSorterJob } = require('../services/sorterJobs.js');
 
 let mongoServer;
 
@@ -46,6 +47,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
+  emailSorter.lookupDomainMx.mockImplementation(defaultLookup);
   await Promise.all([SorterJob.deleteMany({}), SorterResult.deleteMany({}), SorterCache.deleteMany({})]);
 });
 
@@ -125,6 +127,120 @@ describe('persistent Email Sorter jobs', () => {
     const result = await SorterResult.findOne({ jobId: job._id }).lean();
     expect(cancelled.processed).toBe(0);
     expect(result.status).toBe('Pending');
+  });
+
+  it('cancels active DNS work promptly and leaves a large pending list untouched', async () => {
+    const userId = new mongoose.Types.ObjectId();
+    const job = await SorterJob.create({ userId, filename: 'large-cancel.txt', status: 'Processing', total: 1000 });
+    await SorterResult.insertMany(Array.from({ length: 1000 }, (_, index) => ({
+      userId,
+      jobId: job._id,
+      originalEmail: `user${index}@example.test`,
+      email: `user${index}@example.test`,
+      domain: 'example.test',
+      status: 'Pending',
+    })));
+
+    let markLookupStarted;
+    const lookupStarted = new Promise((resolve) => { markLookupStarted = resolve; });
+    let lookupCount = 0;
+    emailSorter.lookupDomainMx.mockImplementation((domain, timeout, signal) => {
+      lookupCount += 1;
+      markLookupStarted();
+      return new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          const error = new Error('cancelled');
+          error.code = 'ABORT_ERR';
+          reject(error);
+        }, { once: true });
+      });
+    });
+
+    const runPromise = runSorterJob(job._id);
+    await lookupStarted;
+    await SorterJob.updateOne({ _id: job._id }, { $set: { status: 'Cancellation Requested' } });
+    cancelSorterJob(job._id);
+    await runPromise;
+
+    const cancelled = await SorterJob.findById(job._id);
+    expect(cancelled.status).toBe('Cancelled');
+    expect(await SorterResult.countDocuments({ jobId: job._id, status: 'Pending' })).toBe(1000);
+    expect(lookupCount).toBe(1);
+
+    emailSorter.lookupDomainMx.mockImplementation(defaultLookup);
+    const nextJob = await SorterJob.create({ userId, filename: 'next-task.txt', status: 'Processing', total: 1 });
+    await SorterResult.create({
+      userId,
+      jobId: nextJob._id,
+      originalEmail: 'next@gmail.com',
+      email: 'next@gmail.com',
+      domain: 'gmail.com',
+      status: 'Pending',
+    });
+    await runSorterJob(nextJob._id);
+    expect((await waitForJob(nextJob._id, 'Completed')).processed).toBe(1);
+    expect((await SorterJob.findById(job._id)).status).toBe('Cancelled');
+  });
+
+  it('interrupts a retry delay and does not schedule another DNS lookup', async () => {
+    const userId = new mongoose.Types.ObjectId();
+    const job = await SorterJob.create({
+      userId,
+      filename: 'retry-cancel.txt',
+      status: 'Processing',
+      total: 1,
+      retryDelayMs: 10000,
+    });
+    await SorterResult.create({
+      userId,
+      jobId: job._id,
+      originalEmail: 'test@example.test',
+      email: 'test@example.test',
+      domain: 'example.test',
+      status: 'Pending',
+    });
+    let lookupCount = 0;
+    emailSorter.lookupDomainMx.mockImplementation(async (domain) => {
+      lookupCount += 1;
+      return {
+        domain,
+        mxRecords: [],
+        dnsStatus: 'Temporary DNS Failure',
+        provider: null,
+        providerCategory: null,
+        confidence: 'Unknown',
+        evidence: 'Temporary DNS failure.',
+      };
+    });
+
+    const runPromise = runSorterJob(job._id);
+    await waitForJob(job._id, 'Processing');
+    const retryDeadline = Date.now() + 3000;
+    while (Date.now() < retryDeadline) {
+      const current = await SorterJob.findById(job._id);
+      if (current.networkStatus === 'Retrying') break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await SorterJob.updateOne({ _id: job._id }, { $set: { status: 'Cancellation Requested' } });
+    cancelSorterJob(job._id);
+    await runPromise;
+
+    expect((await SorterJob.findById(job._id)).status).toBe('Cancelled');
+    expect(lookupCount).toBe(1);
+    expect((await SorterResult.findOne({ jobId: job._id })).status).toBe('Pending');
+  });
+
+  it('recovers a persisted cancellation request as cancelled, not resumable', async () => {
+    const job = await SorterJob.create({
+      userId: new mongoose.Types.ObjectId(),
+      filename: 'restart-cancel.txt',
+      status: 'Cancellation Requested',
+      total: 1,
+    });
+
+    await recoverSorterJobs();
+
+    expect((await SorterJob.findById(job._id)).status).toBe('Cancelled');
   });
 
   it('reconciles persisted results if the process stopped before updating job counters', async () => {

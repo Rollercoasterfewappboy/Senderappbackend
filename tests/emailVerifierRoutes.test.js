@@ -87,6 +87,45 @@ afterEach(() => {
 });
 
 describe('Advanced Email Verifier routes and shared licensing', () => {
+  it('keeps cancellation requested until the worker confirms stop and preserves saved results', async () => {
+    const key = generateProductLicenseKey(VERIFIER_PRODUCT_ID);
+    await SorterLicense.create({
+      product: VERIFIER_PRODUCT_ID,
+      keyHash: hashLicenseKey(key),
+      keyId: new mongoose.Types.ObjectId().toString(),
+      maskedKey: maskLicenseKey(key),
+      status: 'Active',
+      createdBy: 'test-admin',
+      assignedTo: user._id,
+    });
+    await request.post('/email-verifier/license/redeem').set(auth(userToken)).send({ key });
+
+    const job = await EmailVerificationJob.create({
+      userId: user._id,
+      status: 'Processing',
+      total: 1,
+    });
+    const result = await EmailVerificationResult.create({
+      userId: user._id,
+      jobId: job._id,
+      originalEmail: 'pending@example.test',
+      email: 'pending@example.test',
+      domain: 'example.test',
+      status: 'Pending',
+    });
+
+    const requested = await request.post(`/email-verifier/jobs/${job._id}/cancel`).set(auth(userToken)).send({});
+    expect(requested.status).toBe(200);
+    expect(requested.body.job.status).toBe('Cancellation Requested');
+    expect((await request.post(`/email-verifier/jobs/${job._id}/cancel`).set(auth(userToken)).send({})).body.job.status)
+      .toBe('Cancellation Requested');
+
+    const { runEmailVerificationJob } = require('../services/emailVerificationJobs.js');
+    await runEmailVerificationJob(job._id);
+    expect((await EmailVerificationJob.findById(job._id)).status).toBe('Cancelled');
+    expect((await EmailVerificationResult.findById(result._id)).status).toBe('Pending');
+  });
+
   it('creates a lifetime verifier key through Global Admin and redeems it once', async () => {
     const generated = await adminRequest.post('/global-admin/sorter-licenses')
       .set(auth(adminToken))

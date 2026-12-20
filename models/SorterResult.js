@@ -18,6 +18,7 @@ const SorterResultSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 SorterResultSchema.index({ jobId: 1, email: 1 }, { unique: true });
+SorterResultSchema.index({ jobId: 1, status: 1, domain: 1 });
 SorterResultSchema.index({ jobId: 1, provider: 1 });
 
 module.exports = mongoose.model('SorterResult', SorterResultSchema);

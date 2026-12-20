@@ -70,16 +70,28 @@ const router = express.Router();
 const operationRegistry = createOperationRegistry();
 const requireSenderLicense = requireProductEntitlement(SENDER_PRODUCT_ID, 'Sender License', 'SENDER_LICENSE_REQUIRED');
 
-async function getEmailSendingSettingsSnapshot(userId) {
+async function getEmailSendingSettingsSnapshot(userId, smtpConfigId) {
   const provider = await EmailProvider.findOne({ userId });
   if (!provider) return null;
   if (provider.provider !== 'smtp') {
     return { provider: provider.provider };
   }
   const configs = Array.isArray(provider.smtp) ? provider.smtp : (provider.smtp ? [provider.smtp] : []);
-  const enabled = configs.find(config => config.enabled !== false);
-  if (!enabled) return { provider: 'smtp', smtp: null };
-  return { provider: 'smtp', smtp: normalizeSmtpConfig(enabled) };
+  if (!smtpConfigId) {
+    return {
+      provider: 'smtp',
+      rotationMode: 'auto',
+      smtpConfigs: configs
+        .filter(config => config.enabled !== false)
+        .map(config => normalizeSmtpConfig(typeof config.toObject === 'function' ? config.toObject() : config)),
+    };
+  }
+  const enabled = smtpConfigId
+    ? configs.find(config => String(config._id) === String(smtpConfigId) && config.enabled !== false)
+    : configs.find(config => config.enabled !== false);
+  if (!enabled) return { provider: 'smtp', smtp: null, smtpConfigId };
+  const enabledObject = typeof enabled.toObject === 'function' ? enabled.toObject() : enabled;
+  return { provider: 'smtp', smtp: normalizeSmtpConfig(enabledObject), smtpConfigId: String(enabled._id), rotationMode: 'single' };
 }
 
 // Configure Cloudinary from env
@@ -335,6 +347,7 @@ router.post('/settings', authenticateToken, requireUser, async (req, res) => {
           return {
             ...DEFAULT_SMTP_CONFIG,
             ...normalized,
+            _id: previous?._id || config._id || undefined,
             ...(previous ? { lastSubmissionAt: previous.lastSubmissionAt } : {}),
           };
         });
@@ -598,9 +611,9 @@ router.post('/settings/test', authenticateToken, requireUser, requireSenderLicen
           host: active.host,
           port: Number(active.port || 587),
           logger: false,
-          connectionTimeout: Number(active.connectionTimeout) || 30000,
-          greetingTimeout: Number(active.connectionTimeout) || 30000,
-          socketTimeout: Number(active.connectionTimeout) || 30000,
+          connectionTimeout: Math.min(Number(active.connectionTimeout) || 15000, 15000),
+          greetingTimeout: Math.min(Number(active.connectionTimeout) || 15000, 15000),
+          socketTimeout: Math.min(Number(active.connectionTimeout) || 15000, 15000),
         };
         const encryption = active.encryption || 'ssl';
         const port = Number(active.port || 587);
@@ -716,12 +729,14 @@ router.post('/send', authenticateToken, requireUser, requireSenderLicense, requi
       path: file.path,
       contentType: file.mimetype,
     }));
-    const smtpSettingsSnapshot = await getEmailSendingSettingsSnapshot(userId);
+    const smtpSettingsSnapshot = await getEmailSendingSettingsSnapshot(userId, req.body.smtpConfigId);
     const job = await SendingJob.create({
       userId,
       channel: 'email',
       status: 'Queued',
       smtpSettingsSnapshot,
+      smtpSelectionMode: req.body.smtpConfigId ? 'single' : 'auto',
+      smtpConfigId: req.body.smtpConfigId ? String(req.body.smtpConfigId) : null,
       idempotencyKey: req.body.idempotencyKey || null,
       recipientStorageVersion: 2,
       recipientStorageState: 'Importing',
@@ -1361,12 +1376,14 @@ router.post('/send-bulk', authenticateToken, requireUser, requireSenderLicense, 
           path: file.path,
           contentType: file.mimetype,
         }));
-        const smtpSettingsSnapshot = await getEmailSendingSettingsSnapshot(userId);
+        const smtpSettingsSnapshot = await getEmailSendingSettingsSnapshot(userId, req.body.smtpConfigId);
         const job = await SendingJob.create({
           userId,
           channel: 'email',
           status: 'Queued',
           smtpSettingsSnapshot,
+          smtpSelectionMode: req.body.smtpConfigId ? 'single' : 'auto',
+          smtpConfigId: req.body.smtpConfigId ? String(req.body.smtpConfigId) : null,
           idempotencyKey: req.body.idempotencyKey || null,
           recipientStorageVersion: 2,
           recipientStorageState: 'Importing',

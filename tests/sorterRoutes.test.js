@@ -83,6 +83,37 @@ afterAll(async () => {
 });
 
 describe('Email Sorter licensing and task APIs', () => {
+  it('confirms cancellation of a paused task without deleting saved results', async () => {
+    const key = await createActiveLicense(user._id);
+    await request.post('/sorter/license/redeem').set(auth(userToken)).send({ key });
+    const job = await SorterJob.create({
+      userId: user._id,
+      filename: 'paused-cancel.txt',
+      status: 'Paused',
+      total: 1,
+      processed: 1,
+    });
+    const result = await SorterResult.create({
+      userId: user._id,
+      jobId: job._id,
+      originalEmail: 'saved@example.test',
+      email: 'saved@example.test',
+      domain: 'example.test',
+      status: 'Classified',
+      provider: 'Test Provider',
+    });
+
+    const cancelled = await request.post(`/sorter/jobs/${job._id}/cancel`).set(auth(userToken)).send({});
+
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.body.job.status).toBe('Cancelled');
+    expect((await SorterJob.findById(job._id)).status).toBe('Cancelled');
+    expect(await SorterResult.findById(result._id)).not.toBeNull();
+    const otherKey = await createActiveLicense(otherUser._id);
+    await request.post('/sorter/license/redeem').set(auth(otherUserToken)).send({ key: otherKey });
+    expect((await request.post(`/sorter/jobs/${job._id}/cancel`).set(auth(otherUserToken)).send({})).status).toBe(404);
+  });
+
   it('redeems a key atomically once and disables the entitlement when Global Admin disables it', async () => {
     const key = await createActiveLicense(user._id);
     const [first, second] = await Promise.all([
