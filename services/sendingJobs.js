@@ -7,6 +7,7 @@ const EmailLog = require('../models/EmailLog.js');
 const SmsLog = require('../models/SmsLog.js');
 const SorterLicense = require('../models/SorterLicense.js');
 const { sendEmailWithProvider } = require('../utils/emailSenders.js');
+const { createHash } = require('crypto');
 const { sendSmsWithProvider, normalizePhone } = require('../utils/smsProviders.js');
 const { normalizeSmtpConfig } = require('../utils/smtpConfiguration.js');
 const placeholderService = require('./placeholderService.js');
@@ -135,6 +136,7 @@ function emitJobProgress(job, eventType, recipient, extra = {}) {
       recipient: recipient.recipient,
       email: job.channel === 'email' ? recipient.recipient : undefined,
       status: recipient.status,
+      providerMessageId: recipient.providerMessageId || null,
       success: successStatuses.includes(recipient.status)
         ? true
         : recipient.status === 'Failed'
@@ -629,6 +631,52 @@ async function finalizeJob(job) {
   return job;
 }
 
+async function failSendingJob(jobId, error) {
+  let job = await SendingJob.findById(jobId);
+  if (!job || ['Completed', 'Failed', 'Cancelled', 'Partially Cancelled'].includes(job.status)) return;
+  const message = error?.message || 'The sending worker failed before completing the job.';
+  const processedAt = new Date();
+  if (job.recipientStorageVersion === 2) {
+    await Promise.all([
+      SendingRecipient.updateMany(
+        { jobId, status: { $in: ['Pending', 'Queued', 'Retrying', 'Deferred'] } },
+        { $set: { status: 'Failed', error: message, processedAt, nextAttemptAt: null } },
+      ),
+      SendingRecipient.updateMany(
+        { jobId, status: 'Processing' },
+        { $set: { status: 'Unknown', error: 'The worker failed before the provider outcome could be confirmed.', processedAt } },
+      ),
+    ]);
+  } else {
+    for (const recipient of job.recipients || []) {
+      if (['Pending', 'Queued', 'Retrying', 'Deferred'].includes(recipient.status)) {
+        recipient.status = 'Failed';
+        recipient.error = message;
+        recipient.processedAt = processedAt;
+        recipient.nextAttemptAt = null;
+      } else if (recipient.status === 'Processing') {
+        recipient.status = 'Unknown';
+        recipient.error = 'The worker failed before the provider outcome could be confirmed.';
+        recipient.processedAt = processedAt;
+      }
+    }
+  }
+  job.error = message;
+  job.activeThreads = 0;
+  job.currentConnections = 0;
+  job.startedAt = job.startedAt || processedAt;
+  await job.save();
+  job = await finalizeJob(job);
+  if (job.successCount === 0) {
+    job.status = 'Failed';
+    job.operationState = 'Failed';
+    job.error = message;
+    await job.save();
+  }
+  emitJobProgress(job, 'start');
+  emitJobProgress(job, 'complete');
+}
+
 async function processEmailJob(jobId) {
   if (activeJobs.has(String(jobId))) return;
   activeJobs.add(String(jobId));
@@ -670,27 +718,57 @@ async function processEmailJob(jobId) {
       return;
     }
 
-    const providerDoc = await EmailProvider.findOne({ userId: job.userId });
+    const savedProviderDoc = await EmailProvider.findOne({ userId: job.userId });
     const snapshot = job.smtpSettingsSnapshot;
+    if (!savedProviderDoc) throw new Error('No email provider is configured for this user.');
+    const savedProvider = typeof savedProviderDoc.toObject === 'function'
+      ? savedProviderDoc.toObject()
+      : { ...savedProviderDoc };
+    const providerType = snapshot?.provider || savedProvider.provider;
+    const providerDoc = {
+      ...savedProvider,
+      provider: providerType,
+      ...(providerType === 'aws' && snapshot?.aws ? { aws: snapshot.aws } : {}),
+      ...(providerType === 'resend' && snapshot?.resend ? { resend: snapshot.resend } : {}),
+    };
     const snapshotConfigs = snapshot?.provider === 'smtp' && Array.isArray(snapshot.smtpConfigs)
       ? snapshot.smtpConfigs
       : snapshot?.provider === 'smtp' && snapshot.smtp
         ? [snapshot.smtp]
         : [];
-    const providerConfigs = providerDoc?.provider === 'smtp'
+    const providerConfigs = providerType === 'smtp'
       ? (Array.isArray(providerDoc.smtp) ? providerDoc.smtp : providerDoc.smtp ? [providerDoc.smtp] : [])
       : [];
     const autoRotate = snapshot?.rotationMode === 'auto' || (!snapshot?.smtpConfigId && snapshotConfigs.length > 0);
-    const enabledConfigs = (snapshotConfigs.length ? snapshotConfigs : providerConfigs)
-      .filter(config => config && config.enabled !== false)
-      .map(config => normalizeSmtpConfig(config));
-    if (enabledConfigs.length === 0) {
+    const enabledConfigs = providerType === 'smtp'
+      ? (snapshotConfigs.length ? snapshotConfigs : providerConfigs)
+        .filter(config => config && config.enabled !== false)
+        .map(config => normalizeSmtpConfig(config))
+      : [];
+    if (providerType === 'smtp' && enabledConfigs.length === 0) {
       throw new Error('No enabled SMTP configurations are available.');
     }
-    const rotationConfigs = autoRotate ? enabledConfigs : [enabledConfigs.find(config => String(config._id) === String(snapshot?.smtpConfigId)) || enabledConfigs[0]];
-    const smtpConfig = normalizeSmtpConfig(rotationConfigs[0]);
-    const configuredThreads = smtpConfig.multithreadingEnabled ? smtpConfig.threadCount : 1;
-    const maxConnections = smtpConfig.maxConcurrentConnections;
+    if (providerType === 'resend' && !providerDoc.resend?.apiKey) {
+      throw new Error("Resend API key is missing from this job's saved provider settings.");
+    }
+    if (providerType === 'aws' && (!providerDoc.aws?.username || !providerDoc.aws?.password || !providerDoc.aws?.region)) {
+      throw new Error('AWS access key, secret access key, or region is missing from this job’s saved provider settings.');
+    }
+    if (!['smtp', 'resend', 'aws'].includes(providerType)) {
+      throw new Error(`Unsupported email provider: ${providerType}`);
+    }
+    const rotationConfigs = providerType === 'smtp'
+      ? autoRotate
+        ? enabledConfigs
+        : [enabledConfigs.find(config => String(config._id) === String(snapshot?.smtpConfigId)) || enabledConfigs[0]]
+      : [];
+    const smtpConfig = providerType === 'smtp'
+      ? normalizeSmtpConfig(rotationConfigs[0])
+      : { retryEnabled: false, maxRetryAttempts: 0 };
+    const configuredThreads = providerType === 'smtp' && smtpConfig.multithreadingEnabled
+      ? smtpConfig.threadCount
+      : 1;
+    const maxConnections = providerType === 'smtp' ? smtpConfig.maxConcurrentConnections : 1;
     const jobContext = { userId: job.userId, payload: job.payload };
 
     job.status = 'Processing';
@@ -911,16 +989,21 @@ async function processEmailJob(jobId) {
                 bodyPlainText: placeholderService.render(jobContext.payload.bodyPlainText || '', { email: recipient.recipient, recipientName }, { sanitize: true, logWarnings: false }),
               };
               const elapsedStartedAt = Date.now();
-              const isSmtpProvider = providerDoc.provider === 'smtp';
+              const isSmtpProvider = providerType === 'smtp';
               if (!isSmtpProvider) submissionTracker.started();
               try {
-                const rotationIndex = autoRotate
+                const rotationIndex = providerType === 'smtp' && autoRotate
                   ? (Number(recipient.recipientOrdinal) || 0) % rotationConfigs.length
                   : 0;
-                const activeSmtpConfig = normalizeSmtpConfig(rotationConfigs[rotationIndex]);
-                const sendProviderDoc = providerDoc.provider === 'smtp'
-                  ? { ...providerDoc.toObject(), smtp: [activeSmtpConfig] }
+                const activeSmtpConfig = providerType === 'smtp'
+                  ? normalizeSmtpConfig(rotationConfigs[rotationIndex])
+                  : null;
+                const sendProviderDoc = providerType === 'smtp'
+                  ? { ...providerDoc, smtp: [activeSmtpConfig] }
                   : providerDoc;
+                const providerIdempotencyKey = `ig-${jobId}-${Number.isInteger(recipient.recipientOrdinal)
+                  ? recipient.recipientOrdinal
+                  : createHash('sha256').update(String(recipient.recipient).toLowerCase()).digest('hex')}`;
                 result = await sendEmailWithProvider({
                   providerDoc: sendProviderDoc,
                   to: [recipient.recipient],
@@ -936,6 +1019,7 @@ async function processEmailJob(jobId) {
                   attachments: jobContext.payload.attachments || [],
                   workerId,
                   transportScope: String(jobId),
+                  idempotencyKey: providerIdempotencyKey,
                   sendingControl,
                   onConnectionChange: (count, accountKey) => {
                     shared.accountConnections.set(accountKey, count);
@@ -961,7 +1045,7 @@ async function processEmailJob(jobId) {
               submissionTracker.outcomePending();
               const processingMs = Date.now() - elapsedStartedAt;
 
-              errorMessage = result.success ? null : (result.error || 'SMTP send failed');
+              errorMessage = result.success ? null : (result.error || 'Email provider send failed');
               if (result.success) {
                 outcomeStatus = 'Accepted';
                 outcome = 'Accepted';
@@ -973,7 +1057,11 @@ async function processEmailJob(jobId) {
                 outcomeStatus = 'Uncertain';
                 outcome = 'Uncertain';
                 updateAdaptiveConcurrency(shared, false);
-              } else if (result.temporary && smtpConfig.retryEnabled && attempt <= smtpConfig.maxRetryAttempts) {
+              } else if (
+                result.temporary
+                && (providerType === 'resend' || (providerType === 'aws' && result.responseCode === 429) || smtpConfig.retryEnabled)
+                && attempt <= (providerType === 'smtp' ? smtpConfig.maxRetryAttempts : 3)
+              ) {
                 retryDelayMs = result.retryAfterMs ?? Math.min(300000, 1000 * (2 ** (attempt - 1)));
                 outcomeStatus = result.retryAfterMs ? 'Deferred' : 'Retrying';
                 outcome = 'Temporary Failure';
@@ -989,6 +1077,7 @@ async function processEmailJob(jobId) {
                   status: outcomeStatus,
                   error: errorMessage,
                   smtpResponseCode: result.responseCode || null,
+                  providerMessageId: result.providerMessageId || null,
                   processedAt: ['Accepted', 'Failed', 'Unknown', 'Uncertain', 'Cancelled'].includes(outcomeStatus) ? finishedAt : null,
                   nextAttemptAt: retryDelayMs ? new Date(Date.now() + retryDelayMs) : null,
                 },
@@ -1062,7 +1151,8 @@ async function processEmailJob(jobId) {
                     fromEmail: jobContext.payload.fromEmail,
                     provider: providerDoc.provider,
                     smtpUsed: result.smtpUsed || null,
-                    status: outcomeStatus === 'Accepted' ? 'Success' : outcomeStatus,
+                    status: outcomeStatus,
+                    providerMessageId: result.providerMessageId || null,
                     error: errorMessage,
                     sentAt: finishedAt,
                   });
@@ -1314,8 +1404,9 @@ async function startSendingJob(jobId) {
   if (activeJobRuns.has(key)) return;
   const run = new Promise(resolve => setImmediate(resolve))
     .then(() => job.channel === 'email' ? processEmailJob(jobId) : processSmsJob(jobId))
-    .catch(error => {
+    .catch(async error => {
       console.error(`[Sending Job] Worker run failed for ${key}:`, error);
+      await failSendingJob(jobId, error);
     })
     .finally(() => {
       if (activeJobRuns.get(key) === run) activeJobRuns.delete(key);

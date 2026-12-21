@@ -90,28 +90,44 @@ const authenticateToken = async (req, res, next) => {
       if (cached && cached.expiresAt > Date.now()) {
         decoded = { ...preliminary, userId: cached.userId || preliminary.userId };
       } else {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 5000);
-      let response;
-      try {
-        response = await fetch(process.env.CENTRAL_AUTH_VALIDATE_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ sessionId: preliminary.sid }),
-          signal: controller.signal,
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+        let response;
+        try {
+          response = await fetch(process.env.CENTRAL_AUTH_VALIDATE_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ sessionId: preliminary.sid }),
+            signal: controller.signal,
+          });
+        } catch (error) {
+          const unavailable = new Error('Central authentication request failed');
+          unavailable.code = 'CENTRAL_AUTH_UNAVAILABLE';
+          unavailable.cause = error;
+          throw unavailable;
+        } finally {
+          clearTimeout(timeout);
+        }
+        if (!response.ok) {
+          if (response.status === 401 || response.status === 403) {
+            return res.status(401).json({ message: 'Central authentication session is inactive or revoked' });
+          }
+          return res.status(503).json({ message: 'Central authentication service is temporarily unavailable' });
+        }
+        let validation;
+        try {
+          validation = await response.json();
+        } catch (error) {
+          const unavailable = new Error('Central authentication response was invalid');
+          unavailable.code = 'CENTRAL_AUTH_UNAVAILABLE';
+          unavailable.cause = error;
+          throw unavailable;
+        }
+        centralValidationCache.set(cacheKey, {
+          expiresAt: Date.now() + CENTRAL_VALIDATION_CACHE_MS,
+          userId: validation.userId || preliminary.userId,
         });
-      } finally {
-        clearTimeout(timeout);
-      }
-      if (!response.ok) {
-        return res.status(401).json({ message: 'Central authentication session is inactive or revoked' });
-      }
-      const validation = await response.json();
-      centralValidationCache.set(cacheKey, {
-        expiresAt: Date.now() + CENTRAL_VALIDATION_CACHE_MS,
-        userId: validation.userId || preliminary.userId,
-      });
-      decoded = { ...preliminary, userId: validation.userId || preliminary.userId };
+        decoded = { ...preliminary, userId: validation.userId || preliminary.userId };
       }
     } else {
       decoded = jwt.verify(token, process.env.JWT_SECRET);
@@ -171,11 +187,19 @@ const authenticateToken = async (req, res, next) => {
 
     next()
   } catch (error) {
-    console.error('JWT AUTH FAILED:', {
+    console.error('AUTHENTICATION FAILED:', {
       name: error.name,
       message: error.message
     })
-    return res.status(401).json({ message: 'Invalid token' })
+    if (error.name === 'TokenExpiredError'
+      || error.name === 'JsonWebTokenError'
+      || error.name === 'NotBeforeError') {
+      return res.status(401).json({ message: 'Invalid or expired token' })
+    }
+    if (error.code === 'CENTRAL_AUTH_UNAVAILABLE' || error.name === 'AbortError') {
+      return res.status(503).json({ message: 'Central authentication service is temporarily unavailable' })
+    }
+    return res.status(500).json({ message: 'Authentication could not be completed' })
   }
 }
 

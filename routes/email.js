@@ -29,6 +29,11 @@ const nodemailer = require('nodemailer');
 
 const { authenticateToken, requireUser, requireAuthorizedIp } = require('../middleware/auth.js');
 const EmailProvider = require('../models/EmailProvider.js');
+const {
+  verifyAwsSesConfiguration,
+  verifyResendConfiguration,
+  verifySmtpConfiguration,
+} = require('../utils/emailProviderConnections.js');
 const EmailLog = require('../models/EmailLog.js');
 const SmtpLog = require('../models/SmtpLog.js');
 const { sendEmailWithProvider, decodeHtmlEntities, closeSmtpTransports } = require('../utils/emailSenders.js');
@@ -74,7 +79,17 @@ async function getEmailSendingSettingsSnapshot(userId, smtpConfigId) {
   const provider = await EmailProvider.findOne({ userId });
   if (!provider) return null;
   if (provider.provider !== 'smtp') {
-    return { provider: provider.provider };
+    const snapshot = { provider: provider.provider };
+    if (provider.provider === 'aws') {
+      snapshot.aws = {
+        username: provider.aws?.username || '',
+        password: provider.aws?.password || '',
+        region: provider.aws?.region || '',
+      };
+    } else if (provider.provider === 'resend') {
+      snapshot.resend = { apiKey: provider.resend?.apiKey || '' };
+    }
+    return snapshot;
   }
   const configs = Array.isArray(provider.smtp) ? provider.smtp : (provider.smtp ? [provider.smtp] : []);
   if (!smtpConfigId) {
@@ -359,8 +374,8 @@ router.post('/settings', authenticateToken, requireUser, async (req, res) => {
       doc.smtp = doc.smtp || [];
     }
 
-    doc.aws = aws || {};
-    doc.resend = resend || {};
+    if (aws && typeof aws === 'object') doc.aws = aws;
+    if (resend && typeof resend === 'object') doc.resend = resend;
     doc.fromEmail = fromEmail || '';
     if (fromNameSelectionMode) {
       const mode = normalizeFromNameSelectionMode(fromNameSelectionMode);
@@ -588,87 +603,42 @@ router.post('/subject-preview', authenticateToken, requireUser, async (req, res)
   }
 });
 
-// POST /settings/test will perform connection verification without
-// persisting any data.  Useful for checking SMTP credentials and network
-// reachability before attempting to send email.
+// Test submitted form settings without persisting them; saved settings remain a fallback for older clients.
 router.post('/settings/test', authenticateToken, requireUser, requireSenderLicense, async (req, res) => {
   try {
-    const { provider, smtp } = req.body;
-
-    console.log('[emailSettings] POST /settings/test called, provider=', provider);
-    if (provider === 'smtp') {
-      const smtpConfigs = Array.isArray(smtp) ? smtp : smtp ? [smtp] : [];
-      const active = smtpConfigs.find((cfg) => cfg?.enabled !== false) || smtpConfigs[0];
-
-      if (!active || !active.host) {
-        return res.json({ success: false, message: 'SMTP host is required' });
-      }
-
-      console.log('[emailSettings] Testing SMTP connection to', active.host, 'port', active.port, 'encryption', active.encryption);
-
-      try {
-        const transportConfig = {
-          host: active.host,
-          port: Number(active.port || 587),
-          logger: false,
-          connectionTimeout: Math.min(Number(active.connectionTimeout) || 15000, 15000),
-          greetingTimeout: Math.min(Number(active.connectionTimeout) || 15000, 15000),
-          socketTimeout: Math.min(Number(active.connectionTimeout) || 15000, 15000),
-        };
-        const encryption = active.encryption || 'ssl';
-        const port = Number(active.port || 587);
-        if (encryption === 'ssl' || port === 465) {
-          transportConfig.secure = true;
-        } else if (encryption === 'tls' || port === 587) {
-          transportConfig.secure = false;
-          transportConfig.requireTLS = true;
-          transportConfig.tls = { rejectUnauthorized: false };
-        } else if (encryption === 'none') {
-          transportConfig.secure = false;
-        }
-        // Determine whether SMTP requires authentication. Accept boolean/string/number
-        const requireAuth = !(active.requireAuth === false || active.requireAuth === 'false' || active.requireAuth === '0' || active.requireAuth === 0);
-        if (requireAuth) {
-          const username = (active.username || '').trim();
-          const password = (active.password || '').trim();
-          if (!username || !password) {
-            return res.json({ success: false, message: 'SMTP username and password are required when authentication is enabled.' });
-          }
-          transportConfig.auth = {
-            user: username,
-            pass: password,
-          };
-          // For authenticated SMTP, always set requireTLS unless using SSL/465
-          if (!transportConfig.secure) {
-            transportConfig.requireTLS = true;
-            if (!transportConfig.tls) transportConfig.tls = {};
-            transportConfig.tls.rejectUnauthorized = false;
-          }
-        }
-        // If requireAuth is false, do NOT set transportConfig.auth (Nodemailer will connect without AUTH)
-        const transporter = nodemailer.createTransport(transportConfig);
-        await transporter.verify();
-        console.log('[emailSettings] SMTP test successful');
-        return res.json({ success: true, message: 'SMTP connection successful' });
-      } catch (verifyErr) {
-        console.warn('[emailSettings] SMTP test failed:', verifyErr.message);
-        let msg = `Connection failed: ${verifyErr.message}`;
-        
-        if (/timeout/i.test(verifyErr.message) || verifyErr.code === 'ETIMEDOUT' || verifyErr.code === 'ECONNREFUSED') {
-          msg = 'Connection timeout. Verify SMTP host and port are correct and network allows outbound connections.';
-        } else if (/auth/i.test(verifyErr.message) || verifyErr.code === 'EAUTH') {
-          msg = 'Authentication failed. Check your SMTP username and password.';
-        }
-        
-        return res.json({ success: false, message: msg });
-      }
+    const savedProvider = await EmailProvider.findOne({ userId: req.user._id });
+    const provider = req.body?.provider || savedProvider?.provider;
+    if (!provider) {
+      return res.status(400).json({ success: false, message: 'Enter provider settings before testing the connection.' });
     }
 
-    // non-SMTP providers don't require verification
-    return res.json({ success: true });
+    console.log('[emailSettings] Testing provider for user:', req.user._id, 'provider:', provider);
+    if (provider === 'smtp') {
+      const smtp = Object.prototype.hasOwnProperty.call(req.body || {}, 'smtp')
+        ? req.body.smtp
+        : savedProvider?.smtp;
+      const message = await verifySmtpConfiguration(smtp);
+      return res.json({ success: true, message });
+    }
+
+    const testProvider = {
+      provider,
+      fromEmail: req.body?.fromEmail ?? savedProvider?.fromEmail,
+      aws: req.body?.aws ?? savedProvider?.aws,
+      resend: req.body?.resend ?? savedProvider?.resend,
+    };
+    if (provider === 'resend') {
+      const message = await verifyResendConfiguration(testProvider);
+      return res.json({ success: true, message });
+    }
+    if (provider === 'aws') {
+      const message = await verifyAwsSesConfiguration(testProvider);
+      return res.json({ success: true, message });
+    }
+    return res.status(400).json({ success: false, message: `Unsupported email provider: ${provider}` });
   } catch (error) {
-    console.error('[emailSettings] SMTP test error:', error);
-    res.json({ success: false, message: error.message });
+    console.error('[emailSettings] Provider test failed:', error.message);
+    res.status(400).json({ success: false, message: error.message });
   }
 });
 

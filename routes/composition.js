@@ -126,7 +126,7 @@ router.delete('/drafts/active/:type', authenticateToken, requireUser, async (req
 
 router.get('/sending-jobs', authenticateToken, requireUser, async (req, res) => {
   const jobs = await SendingJob.find({ userId: req.user._id })
-    .select('-recipients')
+    .select('-recipients -smtpSettingsSnapshot')
     .sort({ createdAt: -1 })
     .limit(100);
   res.json({ success: true, jobs });
@@ -137,6 +137,7 @@ router.get('/sending-jobs/:id', authenticateToken, requireUser, async (req, res)
     .select('recipientStorageVersion');
   if (!metadata) return res.status(404).json({ success: false, error: 'Sending job not found' });
   const query = SendingJob.findOne({ _id: req.params.id, userId: req.user._id });
+  query.select('-smtpSettingsSnapshot');
   if (metadata.recipientStorageVersion === 2) query.select('-recipients');
   const job = await query;
   if (!job) return res.status(404).json({ success: false, error: 'Sending job not found' });

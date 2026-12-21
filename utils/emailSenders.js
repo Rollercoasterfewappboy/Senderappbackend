@@ -25,6 +25,7 @@ const SmtpLog = require('../models/SmtpLog.js');
 const EmailProvider = require('../models/EmailProvider.js');
 const { withSmtpRatePermit } = require('../services/smtpRateManager.js');
 const { getDelayMilliseconds, normalizeSmtpConfig } = require('./smtpConfiguration.js');
+const { sendWithAwsSes } = require('./emailProviderConnections.js');
 
 const smtpTransporters = new Map();
 const SMTP_TRANSPORT_IDLE_MS = 5 * 60 * 1000;
@@ -365,6 +366,7 @@ function addSafeBreaks(html) {
 // manager below instead.
 const RATE_LIMIT_INTERVAL_MS = 500; // 1000ms / 2 = 500ms between requests
 const MAX_RATE_LIMIT_RETRIES = 3;
+const RESEND_REQUEST_TIMEOUT_MS = 30_000;
 
 const rateLimiter = (() => {
   const queue = [];
@@ -475,7 +477,7 @@ function validateHtmlIntegrity(htmlContent) {
   return true;
 }
 
-async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, bodyPlainText, ctaText, ctaLink, replyTo, fromName, fromEmail, attachments, operationController, workerId, transportScope, sendingControl, onConnectionChange, onSubmissionReserved, onSubmissionStarted, onSubmissionFinished }) {
+async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, bodyPlainText, ctaText, ctaLink, replyTo, fromName, fromEmail, attachments, idempotencyKey, operationController, workerId, transportScope, sendingControl, onConnectionChange, onSubmissionReserved, onSubmissionStarted, onSubmissionFinished }) {
   let smtpSendMs = 0;
   const console = {
     ...globalThis.console,
@@ -830,7 +832,12 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
           } catch (logError) {
             console.error('[emailSenders] Failed to record SMTP success:', logError.message);
           }
-          return { success: true, smtpUsed: smtp.name, smtpSendMs };
+          return {
+            success: true,
+            smtpUsed: smtp.name,
+            providerMessageId: sendResult?.messageId || null,
+            smtpSendMs,
+          };
 
         } catch (error) {
           console.error(`[emailSenders] ❌ FAILED with SMTP: ${smtp.name}, Error: ${error.message}`);
@@ -850,7 +857,12 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
             } catch (logError) {
               console.error('[emailSenders] Failed to record SMTP acceptance:', logError.message);
             }
-            return { success: true, smtpUsed: smtp.name, smtpSendMs };
+            return {
+              success: true,
+              smtpUsed: smtp.name,
+              providerMessageId: error.messageId || null,
+              smtpSendMs,
+            };
           }
           if (sendingControl?.isCancelled?.()) error.code = 'SENDING_CANCELLED';
           lastError = error;
@@ -894,67 +906,19 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
       if (lastError) throw lastError;
       throw new Error('All SMTP servers failed.');
     } else if (providerDoc.provider === 'aws') {
-      if (!providerDoc.smtp?.host) {
-        throw new Error('SMTP host not configured for AWS');
-      }
-      if (!providerDoc.smtp?.username) {
-        throw new Error('SMTP username not configured for AWS');
-      }
-      if (!providerDoc.smtp?.password) {
-        throw new Error('SMTP password not configured for AWS');
-      }
-
-      const transporter = nodemailer.createTransport({
-        host: providerDoc.smtp.host,
-        port: Number(providerDoc.smtp.port || 587),
-        secure: providerDoc.smtp?.encryption === 'ssl',
-        auth: {
-          user: providerDoc.smtp.username,
-          pass: providerDoc.smtp.password,
-        },
-        tls: providerDoc.smtp?.encryption === 'tls' ? { ciphers: 'SSLv3' } : undefined,
-        logger: false,
-      });
-      
-      const mailOptions = {
+      const providerMessageId = await sendWithAwsSes({
+        aws: providerDoc.aws,
         from: fromField,
-        to: to || [],
-        bcc: bcc || [],
+        to,
+        bcc,
         subject,
-        ...(replyTo && { replyTo }),
-        attachments,
-        text: plainText,
         html: htmlContent,
-        // ✅ CRITICAL: Ensure Nodemailer sends proper multipart/alternative format
-        headers: {
-          'X-Priority': '3',
-          'X-Mailer': 'MarketBookSolution-Sender',
-        },
-        // ✅ CRITICAL: Explicitly set MIME type options for UTF-8 encoding
-        textEncoding: 'utf8',
-        htmlEncoding: 'utf8',
-        alternative: true,
-      };
-      
-      console.log(`[AWS SES] Preparing to send - mailOptions:`, {
-        from: mailOptions.from,
-        to: mailOptions.to,
-        bcc: mailOptions.bcc,
-        subject: mailOptions.subject,
-        htmlLength: htmlContent?.length || 0,
-        textLength: plainText?.length || 0,
-        attachmentCount: attachments?.length || 0,
+        text: plainText,
+        replyTo,
+        attachments,
+        signal: operationController?.getSignal?.(),
       });
-      console.log(`[AWS SES] ⚠️  SENDING - Plain text field:`, {
-        value: plainText?.substring(0, 200),
-        length: plainText?.length,
-      });
-      console.log(`[AWS SES] Sending multipart/alternative email (HTML + Plain Text)`);
-      
-      // Rate-limited send
-      const sendResult = await rateLimiter.enqueue(() => transporter.sendMail(mailOptions));
-      console.log(`[AWS SES] Email sent successfully - Result:`, sendResult);
-      return { success: true };
+      return { success: true, providerMessageId: providerMessageId || null };
     } else if (providerDoc.provider === 'resend') {
       const apiKey = providerDoc.resend?.apiKey;
       if (!apiKey) throw new Error('Resend API key not configured');
@@ -972,33 +936,9 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
         bcc: resendBcc,
         subject,
         reply_to: replyTo,
-        // we intentionally include the text field only when absolutely
-        // required; some clients/renderers treat the message as plain text
-        // if the payload contains a text part, so omit it for Resend to be
-        // safe and force HTML rendering.  (plainText is still generated
-        // earlier for diagnostics and fallback in other providers.)
         html: htmlContent,
-        // include explicit headers to force correct interpretation
-        headers: {
-          'Content-Type': 'text/html; charset=UTF-8',
-          'Content-Transfer-Encoding': 'quoted-printable',
-        },
+        text: plainText,
       };
-
-      // For Resend we drop the `text` field entirely unless the caller
-      // explicitly wants only plain text (not our case).  This avoids any
-      // chance the provider will deliver the text part as the primary body.
-      if (plainText && providerDoc.provider !== 'resend') {
-        resendPayload.text = plainText;
-      }
-
-      // Some Resend accounts/platforms may respect html_base64; include for
-      // robustness though it's not documented.
-      try {
-        resendPayload.html_base64 = Buffer.from(htmlContent, 'utf-8').toString('base64');
-      } catch (e) {
-        // ignore if Buffer unavailable
-      }
 
       if ((!resendPayload.to || resendPayload.to.length === 0)) {
         throw new Error('Resend payload would be missing required `to` field');
@@ -1026,18 +966,11 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
       if (attachments && attachments.length > 0) {
         resendPayload.attachments = [];
         for (const att of attachments) {
-          try {
-            const fileBuffer = fs.readFileSync(att.path);
-            // Resend API expects either a `content` (base64) or `path` property
-            // on each attachment.  Previously we mistakenly used `data`, which
-            // resulted in a 422 invalid_attachment error.  Use `content` now.
-            resendPayload.attachments.push({
-              filename: att.filename,
-              content: fileBuffer.toString('base64'),
-            });
-          } catch (e) {
-            console.warn('[Resend] Failed to read attachment for Resend payload:', att.path, e.message);
-          }
+          const fileBuffer = fs.readFileSync(att.path);
+          resendPayload.attachments.push({
+            filename: att.filename,
+            content: fileBuffer.toString('base64'),
+          });
         }
         console.log('[Resend] Added attachments to payload:', resendPayload.attachments.map(a => a.filename));
       }
@@ -1047,15 +980,22 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
         headers: {
           'Authorization': `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
+          ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
         },
         signal: operationController?.getSignal?.(),
+        timeout: RESEND_REQUEST_TIMEOUT_MS,
       }));
       
       console.log(`[Resend] Response status: ${res.status}, data:`, res.data);
       
       if (res.data.error) throw new Error(res.data.error);
+      if (!res.data.id) {
+        const error = new Error('Resend returned success without an email ID, so acceptance could not be confirmed.');
+        error.code = 'RESEND_ACCEPTANCE_UNCONFIRMED';
+        throw error;
+      }
       console.log(`[Resend] Email sent successfully with ID: ${res.data.id}`);
-      return { success: true };
+      return { success: true, providerMessageId: res.data.id || null };
     } else {
       throw new Error(`Unsupported email provider: ${providerDoc.provider}`);
     }
@@ -1071,7 +1011,7 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
     }
     // normalize some common network errors so callers can act accordingly
     if (/timeout/i.test(errMsg) || error.code === 'ETIMEDOUT' || error.code === 'ECONNRESET') {
-      errMsg = 'Connection timeout or reset occurred while talking to SMTP server. This may indicate:\n• Hosting provider blocking outbound SMTP (common on Render.com, Heroku, etc.)\n• Firewall/network restrictions\n• SMTP server issues\n\nConsider using AWS SES, SendGrid, or Resend for reliable email delivery.';
+      errMsg = `Connection timeout or reset occurred while talking to ${providerDoc?.provider || 'email provider'}.`;
     }
     if (error.response && error.response.data) {
       try {
@@ -1088,11 +1028,23 @@ async function sendEmailWithProvider({ providerDoc, to, bcc, subject, body, body
       success: false,
       error: errMsg,
       errorCode: error.code || null,
-      responseCode: Number(error.responseCode) || null,
+      responseCode: Number(error.responseCode || error.$metadata?.httpStatusCode || error.response?.status) || null,
       smtpCommand: error.command || null,
       retryAfterMs: getRetryAfterMs(error),
-      temporary: isTemporarySmtpFailure(error),
-      uncertain: error.code === 'SMTP_OUTCOME_UNCERTAIN' || isUncertainSmtpOutcome(error),
+      temporary: isTemporarySmtpFailure(error)
+        || (providerDoc?.provider === 'resend'
+          && Number(error.response?.status) >= 500
+          && Number(error.response?.status) < 600)
+        || (providerDoc?.provider === 'aws'
+          && (Number(error.$metadata?.httpStatusCode || error.response?.status) === 429
+            || ['ThrottlingException', 'TooManyRequestsException'].includes(error.name))),
+      uncertain: error.code === 'SMTP_OUTCOME_UNCERTAIN'
+        || error.code === 'RESEND_ACCEPTANCE_UNCONFIRMED'
+        || error.code === 'AWS_SES_ACCEPTANCE_UNCONFIRMED'
+        || isUncertainSmtpOutcome(error)
+        || (['resend', 'aws'].includes(providerDoc?.provider)
+          && !error.response
+          && ['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET', 'EPIPE', 'ESOCKET'].includes(String(error.code || '').toUpperCase())),
       smtpSendMs,
     };
   }

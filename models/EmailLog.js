@@ -13,6 +13,7 @@ const EmailLogSchema = new mongoose.Schema({
   replyTo: String,
   fromName: String,
   provider: String,
+  providerMessageId: String,
   smtpUsed: String,
   fromEmail: String,
   senderSelectionMethod: { type: String, enum: ['Manual', 'Preview', 'Fallback'], default: 'Manual' },

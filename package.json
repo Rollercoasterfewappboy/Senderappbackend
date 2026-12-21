@@ -32,6 +32,10 @@
     ]
   },
   "dependencies": {
+    "@aws-crypto/sha256-js": "5.2.0",
+    "@aws-sdk/client-sesv2": "3.800.0",
+    "@smithy/protocol-http": "5.3.8",
+    "@smithy/signature-v4": "5.7.6",
     "axios": "^1.10.0",
     "bcryptjs": "^2.4.3",
     "cloudinary": "^1.41.0",

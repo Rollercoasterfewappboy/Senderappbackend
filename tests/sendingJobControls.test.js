@@ -116,6 +116,87 @@ afterAll(async () => {
 });
 
 describe('sending job controls', () => {
+  it('processes Resend jobs from their saved provider snapshot and records accepted message IDs', async () => {
+    const job = await createNormalizedEmailJob(['resend@example.com']);
+    job.smtpSettingsSnapshot = {
+      provider: 'resend',
+      resend: { apiKey: 'key-saved-for-this-job' },
+    };
+    await job.save();
+    emailProviderLookup.mockResolvedValue({
+      userId: job.userId,
+      provider: 'resend',
+      resend: { apiKey: 'newer-key-saved-after-queueing' },
+    });
+    sendEmailWithProvider.mockImplementation(async ({ providerDoc }) => ({
+      success: true,
+      providerMessageId: providerDoc.resend.apiKey === 'key-saved-for-this-job' ? 'resend-id-1' : null,
+    }));
+
+    await startSendingJob(job._id);
+    const completedJob = await waitForJob(job._id, current => current.operationState === 'Completed');
+    const recipient = await SendingRecipient.findOne({ jobId: job._id }).lean();
+
+    expect(sendEmailWithProvider).toHaveBeenCalledTimes(1);
+    expect(sendEmailWithProvider.mock.calls[0][0].providerDoc).toMatchObject({
+      provider: 'resend',
+      resend: { apiKey: 'key-saved-for-this-job' },
+    });
+    expect(sendEmailWithProvider.mock.calls[0][0].idempotencyKey).toBe(`ig-${job._id}-0`);
+    expect(recipient).toMatchObject({ status: 'Accepted', providerMessageId: 'resend-id-1' });
+    expect(completedJob).toMatchObject({ successCount: 1, failedCount: 0 });
+  }, 20000);
+
+  it('fails and reports a queued Resend job when required saved provider credentials are absent', async () => {
+    const job = await createNormalizedEmailJob(['blocked-resend@example.com']);
+    job.smtpSettingsSnapshot = { provider: 'resend', resend: { apiKey: '' } };
+    await job.save();
+    emailProviderLookup.mockResolvedValue({
+      userId: job.userId,
+      provider: 'resend',
+      resend: { apiKey: '' },
+    });
+
+    await startSendingJob(job._id);
+    const failedJob = await waitForJob(job._id, current => current.status === 'Failed');
+    const recipient = await SendingRecipient.findOne({ jobId: job._id }).lean();
+
+    expect(failedJob.error).toContain('Resend API key');
+    expect(recipient).toMatchObject({ status: 'Failed', error: expect.stringContaining('Resend API key') });
+    expect(sendEmailWithProvider).not.toHaveBeenCalled();
+  }, 20000);
+
+  it('settles a Resend job as uncertain when the provider request times out', async () => {
+    const job = await createNormalizedEmailJob(['timeout-resend@example.com']);
+    job.smtpSettingsSnapshot = {
+      provider: 'resend',
+      resend: { apiKey: 'key-saved-for-this-job' },
+    };
+    await job.save();
+    emailProviderLookup.mockResolvedValue({
+      userId: job.userId,
+      provider: 'resend',
+      resend: { apiKey: 'key-saved-for-this-job' },
+    });
+    sendEmailWithProvider.mockResolvedValue({
+      success: false,
+      error: 'Connection timeout or reset occurred while talking to resend.',
+      errorCode: 'ECONNABORTED',
+      uncertain: true,
+    });
+
+    await startSendingJob(job._id);
+    const settledJob = await waitForJob(job._id, current => ['Completed', 'Failed'].includes(current.status));
+    const recipient = await SendingRecipient.findOne({ jobId: job._id }).lean();
+
+    expect(settledJob.status).not.toBe('Queued');
+    expect(settledJob.operationState).toBe('Completed');
+    expect(recipient).toMatchObject({
+      status: 'Uncertain',
+      error: expect.stringContaining('timeout'),
+    });
+  }, 20000);
+
   it('processes normalized recipients with accurate success and failure counters', async () => {
     const job = await createNormalizedEmailJob([
       'accepted@example.com',
